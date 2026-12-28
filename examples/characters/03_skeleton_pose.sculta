@@ -1,0 +1,68 @@
+# One body, modelled once standing straight, and the same body posed by its skeleton.
+# Needs a build with the character helpers: cargo build --release -p sculta-cli --features characters
+units("mm")
+smooth(60)
+
+# The rest pose. Left is +X, the front is -Y. The body below is modelled around these joints.
+rig = skeleton([
+  ("hips", (0, 0, 96)), ("chest", "hips", (0, 0, 114)), ("neck", "chest", (0, 0, 143)), ("head", "neck", (0, -1, 155), (0, -1, 178)),
+  ("arm_l", "chest", (15, 0, 138)), ("fore_l", "arm_l", (33, 0.5, 120)), ("hand_l", "fore_l", (50, -1, 103), (56, -1.5, 97)),
+  ("arm_r", "chest", (-15, 0, 138)), ("fore_r", "arm_r", (-33, 0.5, 120)), ("hand_r", "fore_r", (-50, -1, 103), (-56, -1.5, 97)),
+  ("leg_l", "hips", (8.5, 0, 92)), ("shin_l", "leg_l", (10.5, -1, 50)), ("foot_l", "shin_l", (11.5, 0, 9), (11.5, -13, 3)),
+  ("leg_r", "hips", (-8.5, 0, 92)), ("shin_r", "leg_r", (-10.5, -1, 50)), ("foot_r", "shin_r", (-11.5, 0, 9), (-11.5, -13, 3))])
+
+skin = (0.87, 0.64, 0.5)
+shirt = (0.16, 0.38, 0.44)
+trousers = (0.3, 0.27, 0.32)
+leather = (0.33, 0.17, 0.1)
+steel = (0.78, 0.8, 0.84)
+
+def limb(path, radii, c) = sweep(circle2d(1, segs=28), bezier(path, segs=20), scales=radii, cap="round") | vcolor(c)
+def ball(r, sy, sz, p, c) = sphere(r, segs=36) | scale(1, sy, sz) | move(p) | vcolor(c)
+
+# Trunk, neck and head in one piece.
+_trunk = sweep(ellipse2d(1, 0.68, segs=44), bezier([(0,0,93), (0,-1,106), (0,1,122), (0,0,138)], segs=16), scales=[13, 13.5, 11.5, 13, 15, 13.5], cap="round") | vcolor(ramp=[(80, trousers), (98, trousers), (99, shirt), (150, shirt)])
+_trunk = _trunk | smooth_add(limb([(0,0,140), (0,-0.5,150), (0,-1,160)], [5.4, 4.8, 4.8], skin), 2.5, voxel_size=0.7)
+_trunk = _trunk | smooth_add(ball(10.5, 1.12, 1.25, (0,-1.5,169), skin), 2.5, voxel_size=0.7)
+_trunk = _trunk | smooth_add(ball(1.6, 1.3, 1.6, (0,-13.4,166), skin), 1.4, voxel_size=0.35)
+
+# Sleeves to the elbow, bare forearms, mitten hands.
+_arm = limb([(12,0,139), (22,0.5,131), (33,0.5,120), (36,0.4,117)], [6.4, 5.4, 5], shirt)
+_arm = _arm | smooth_add(limb([(32,0.5,121), (40,0,113), (50,-1,103)], [3.9, 4, 2.7], skin), 0.8, voxel_size=0.4)
+_arm = _arm | smooth_add(ball(3.4, 0.7, 1.5, (0,0,0), skin) | rot(0,-45,0) | move(53,-1.2,100), 1.5, voxel_size=0.45)
+_leg = limb([(8.3,0,96), (9.8,-1,74), (10.6,-1.5,50), (11.5,0.8,28), (11.5,0,6)], [8.2, 7.4, 5.8, 5.4, 3.6], trousers)
+
+body = _trunk | smooth_add(_arm | mirror(x), 4, voxel_size=0.6) | smooth_add(_leg | mirror(x), 3, voxel_size=0.7) | mat("body", (1, 1, 1), roughness=0.75)
+
+# Rigid parts, modelled where they sit on the straight body.
+_boot = cyl(5.6, 15, z0=6, at=(11.5, 0.6, 0)) | bevel(top_rim, 1, segs=3) | add(cyl(6.2, 2.4, z0=18.6, at=(11.5, 0.6, 0)) | bevel(all, 0.5, segs=2))
+_boot = _boot | smooth_add(sphere(1, segs=32) | scale(5.4, 11, 5.4) | move(11.5, -5, 4.6), 2.5, voxel_size=0.6) | cut(box(40, 60, 10, at=(11.5, 0, -5)))
+boot_l = _boot | mat("leather", leather, roughness=0.55)
+boot_r = boot_l | mirror(x, union=false)
+
+# A dagger around the origin: the grip runs along Y, the blade to the front.
+_dagger = cyl(1.1, 11, segs=20) | rot(90, 0, 0) | mat("leather", leather) | add(sphere(1.7) | move(0, 6.4, 0) | mat("brass", (0.83, 0.62, 0.25), metallic=0.8, roughness=0.3))
+_dagger = _dagger | add(box(8, 1.4, 2, at=(0, -5.8, 0)) | mat("brass", (0.83, 0.62, 0.25), metallic=0.8, roughness=0.3))
+_dagger = _dagger | add(extrude2d([(-1.6,-6), (1.6,-6), (1.3,-22), (0,-28), (-1.3,-22)], -0.35, 0.35) | mat("steel", steel, metallic=0.9, roughness=0.25))
+
+# The pose: turn joints about X, Y and Z, and let the hands and feet reach for a point.
+_lunge = rig | turn("hips", (6, 0, -14), move=(0, 0, -20))
+_lunge = _lunge | turn([("chest", (6, 4, -16)), ("neck", (-4, 0, 14)), ("head", (-4, 0, 14))])
+_lunge = _lunge | reach("foot_l", (17, -36, 9), bend=(0.2, -1, 0.2), hold=true) | reach("foot_r", (-17, 37, 15.5), bend=(-0.4, -1, 0))
+_lunge = _lunge | reach("hand_r", (-36, -40, 122), bend=(-1, 0, -0.6), hold=true) | reach("hand_l", (42, 22, 128), bend=(1, 0.3, -0.8))
+
+# The dagger is held by the grip: 4 below and 2.5 beside the wrist of the straight body.
+_held = _dagger | move(-2.5, -1, -4)
+
+def left(m) = m | move(-58, 34, 0)
+def right(m) = m | move(44, 0, 0)
+rest_body = left(body)
+rest_boot_l = left(boot_l)
+rest_boot_r = left(boot_r)
+rest_dagger = left(_held | attach(rig, "hand_r", origin=true))
+
+body = right(body | pose(_lunge))
+boot_l = right(boot_l | attach(_lunge, "foot_l"))
+boot_r = right(boot_r | attach(_lunge, "foot_r"))
+dagger = right(_held | attach(_lunge, "hand_r", origin=true))
+floor = cyl(1, 2, z0=-2, segs=96) | scale(125, 80, 1) | mat("floor", (0.72, 0.7, 0.67), roughness=0.9)

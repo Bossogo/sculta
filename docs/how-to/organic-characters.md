@@ -7,6 +7,11 @@ Every example below is in [`examples/characters`](../../examples/characters); re
 sculta eval --scene --view iso --size 1200 --aa --render out.png examples/characters/01_painted_blends.sculta
 ```
 
+| | In the default build |
+| --- | --- |
+| [Smooth blends](#smooth-blends) | Yes |
+| [Skeletons](#skeletons) | No. Build with `--features characters` |
+
 ## Smooth blends
 
 ```text
@@ -53,3 +58,56 @@ hand = hand | smooth_add(_finger, 1.2, voxel_size=0.3)
 | One core | 3930 ms | 1345 ms (2.9x) |
 
 v0.5.1 also ignored voxel sizes below 1/96 of the part, so it did that work with cells up to 6 times larger than asked for.
+
+## Skeletons
+
+A skeleton is a set of named joints. Model the body once, standing straight, then turn the joints: the body follows, and other parts can ride on its bones.
+
+The project keeps rigging out of its core, so this is a Cargo feature. It adds nothing to the default build:
+
+```bash
+cargo build --release -p sculta-cli -p sculta-mcp --features characters
+```
+
+```text
+rig = skeleton([
+  ("hips", (0, 0, 96)), ("chest", "hips", (0, 0, 114)), ("head", "chest", (0, 0, 150), (0, 0, 176)),
+  ("arm_l", "chest", (15, 0, 138)), ("fore_l", "arm_l", (33, 0, 120)), ("hand_l", "fore_l", (50, 0, 103), (56, 0, 97))])
+
+pose1 = rig | turn("chest", (5, 0, -15)) | reach("hand_l", (20, -40, 130), bend=(1, 0, -0.5))
+body = body | pose(pose1)
+dagger = dagger | attach(pose1, "hand_l")
+```
+
+| Helper | What it does |
+| --- | --- |
+| `skeleton([...])` | The joints of the rest pose. The first bone is `(name, (x,y,z))`, every other `(name, parent, (x,y,z))`. Give the last bone of a limb, and the head, a tip as fourth item |
+| `rig \| turn(name, (rx,ry,rz))` | Turns a joint and everything below it, in degrees about the X, Y and Z of the rest pose, in the order of `rot`. Also `turn(name, 45, axis=(1,0,0))` and `turn([(name, (rx,ry,rz)), ...])`. Turns add up |
+| `rig \| turn("hips", (0,0,0), move=(x,y,z))` | Moves the whole skeleton. Only the first bone can move |
+| `rig \| reach(name, (x,y,z), bend=, hold=false)` | Puts a hand or foot at a point by turning the two bones above it. `bend` is the direction the elbow or knee points to. `hold=true` keeps the direction of the hand or foot itself |
+| `part \| pose(rig, bones=)` | Bends a watertight part along with the skeleton |
+| `part \| attach(rig, name, origin=false)` | Moves a rigid part with a bone. Model it on the straight body, or around `(0,0,0)` with `origin=true` |
+| `joint(rig, name, offset=)` | Where a joint is in the pose, as a point for `move(...)` or a path |
+
+A skeleton is a value: `rig` keeps its rest pose, and every `turn` or `reach` gives a new one. `sculta spec --topic characters` prints a short version of this table.
+
+What to expect from `pose`:
+
+- The outside of an elbow or knee is rounded with the thickness of the limb, and the inside folds without crossing itself. The part stays closed: `WT=ok NM=0 B=0`.
+- Paint, materials, UVs and tags stay on their faces. Faces are split near the bends, so a coarse limb still bends round. Analytic surfaces are dropped.
+- Turn the trunk first and let hands and feet `reach` afterwards. A hand that already reached moves along when the chest turns.
+- A target that is too far away stretches the limb toward it and gives a warning with the missing distance.
+- Bends of up to about 120 degrees at elbows and knees, and 90 degrees at shoulders and hips, look clean. When a pose presses parts of the body through each other, strict mode stops with the place.
+- For a deeper bend, pose the limb as a part of its own and join it afterwards. The blend then follows the pose:
+
+```text
+body = (_trunk | pose(pose1)) | smooth_add(_arm | pose(pose1, bones="arm_l"), 4)
+```
+
+`bones="arm_l"` stands for that bone and everything below it, `bones=["arm_l", "fore_l"]` for just those. Without it, the skin near another bone follows that bone.
+
+Poses are static. There is no animation and no skinned glTF export.
+
+[`03_skeleton_pose.sculta`](../../examples/characters/03_skeleton_pose.sculta) models one body and shows it in the rest pose and in a lunge, with boots on its feet and a dagger in its hand.
+
+![One body in its rest pose and in a lunge](../../examples/characters/03_skeleton_pose.png)

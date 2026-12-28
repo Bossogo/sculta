@@ -61,6 +61,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sculta-character"
+version = "0.5.1"
+dependencies = [
+ "sculta-core",
+ "sculta-lang",
+ "smallvec",
+]
+
+[[package]]
 name = "sculta-cli"
 version = "0.5.1"
 dependencies = [
@@ -94,6 +103,7 @@ dependencies = [
 name = "sculta-lang"
 version = "0.5.1"
 dependencies = [
+ "sculta-character",
  "sculta-core",
  "serde_json",
 ]

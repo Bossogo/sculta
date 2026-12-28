@@ -1,0 +1,18 @@
+[package]
+name = "sculta-character"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in character helpers for Sculta: a skeleton to pose bodies with"
+
+[dependencies]
+sculta-core = { path = "../sculta-core" }
+smallvec = "1.16"
+
+[dev-dependencies]
+sculta-lang = { path = "../sculta-lang", features = ["characters"] }
+
+[lints]
+workspace = true

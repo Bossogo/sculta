@@ -37,6 +37,7 @@ Review changes on Mondays while development is active. Skip the release if there
 - `crates/sculta-lang` — `Sculta-Pipe` DSL, parser, evaluator, GBNF grammar
 - `crates/sculta-cli` / `sculta-mcp` / `sculta-wasm` — CLI, stdio MCP server, and `sculta` WASM package
 - `crates/sculta-server` — opt-in headless HTTP worker
+- `crates/sculta-character` — opt-in character helpers behind the `characters` feature: skeletons that pose bodies at modelling time ([how-to](docs/how-to/organic-characters.md#skeletons))
 - `contribute/` — blueprints and notes for upcoming features and addons
 
 ## Four Rules to Keep in Mind

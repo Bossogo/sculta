@@ -27,6 +27,9 @@ jobs:
           cargo test --locked --no-fail-fast --profile ci
           -p sculta-core -p sculta-lang -p sculta-cli -p sculta-mcp -p sculta-server -p sculta-print -p sculta-cad -p sculta-sheet -p sculta-fem
           -- --skip test_10000_fuzzed_modeling_operations_zero_crashes_zero_nans
+      - name: Test the opt-in character helpers
+        # On its own, so that the tests above run against the default build.
+        run: cargo test --locked --no-fail-fast --profile ci -p sculta-character
 
   wasm-npm-smoke:
     name: WASM & npm smoke

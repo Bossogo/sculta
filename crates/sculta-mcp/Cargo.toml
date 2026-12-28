@@ -33,3 +33,5 @@ workspace = true
 
 [features]
 jpeg = ["sculta-core/jpeg"]
+# Opt-in character helpers (see docs/how-to/organic-characters.md).
+characters = ["sculta-lang/characters"]

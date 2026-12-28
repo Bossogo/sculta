@@ -206,9 +206,10 @@ pub fn is_invariant_violation_err(err: &str) -> bool {
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/sculta_pipe.gbnf");
 
-/// Concise reference for Sculta-Pipe (~485 o200k tokens).
-/// Keeps core MCP tool schemas strictly under 800 tokens; advanced topics load on demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Sculta-Pipe (Z-up, watertight, default m; scalars persist; # comment, // floor-div):
+/// The text of [`SPEC_PIPE`], with a last line for builds that have more to say.
+macro_rules! spec_pipe {
+    ($more:literal) => {
+        concat!(r#"Sculta-Pipe (Z-up, watertight, default m; scalars persist; # comment, // floor-div):
 name = expr | op (multi-line |; _tmp local; del("name"); def f(a=1)=expr; a if c else b; [e for i in range(n) if c], [e for i in xs], [e for (x,z) in pairs]; mesh lists union; [..]+[..]; add/cut/union([..]); len/sum; math +-*/ // % < <= > >= == != and or not sqrt sin cos tan asin acos atan atan2 abs pi; "+" joins str+num; last exports, pass --scene/scene=true for all).
 Prims (at=(x,y,z)|[...], z0=Z, rot=(rx,ry,rz)):
 box(sx,sy,sz) cyl(r,h,segs=32,axis=z) [6:k*60deg] cone(r0,r1,h,segs=32) sphere(r,segs=32,rings=) icosphere(r,subdiv=1) torus(R,r,segs=32,rings=) pipe(ro,ri,h)
@@ -220,7 +221,17 @@ bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|seam|between(
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
 mat(name,color=(r,g,b[,a]),metallic=0,roughness=0.5,alpha=1,emissive=(r,g,b),transmission=0,double_sided=false) color(r,g,b[,a]) smooth(angle=35) flat() group(path) inst(p,at=,rot=,group=) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
 Limits: 4096 stmts, 200k faces/part, 512 range/at/batch, 8192 comp, 16/2048 macro, 256 array (64 overlap); inst() for copies.
-Topics: patterns(multi-part hero props,visual refinement) deform(solidify,deform,map_surface,smooth_add/cut) curves(bezier,nurbs,sweep,rect2d/fillet2d/cut2d) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,repair,bisect,load) scene(group,inst,assert,swing_clear) stdlib(cbore,heatset,snap,gusset,hinge,d_shaft,oring) limits"#;
+Topics: patterns(multi-part hero props,visual refinement) deform(solidify,deform,map_surface,smooth_add/cut) curves(bezier,nurbs,sweep,rect2d/fillet2d/cut2d) uv(unwrap,tangents,decimate,vcolor) remesh(remesh,repair,bisect,load) scene(group,inst,assert,swing_clear) stdlib(cbore,heatset,snap,gusset,hinge,d_shaft,oring) limits"#, $more)
+    };
+}
+
+/// Concise reference for Sculta-Pipe (~485 o200k tokens).
+/// Keeps core MCP tool schemas strictly under 800 tokens; advanced topics load on demand via `spec_topic`.
+#[cfg(not(feature = "characters"))]
+pub const SPEC_PIPE: &str = spec_pipe!("");
+/// The same with the opt-in character helpers.
+#[cfg(feature = "characters")]
+pub const SPEC_PIPE: &str = spec_pipe!("\nCharacters (topic characters): skeleton([(name,(x,y,z)),(name,parent,(x,y,z)),...]) rig|turn(name,(rx,ry,rz)) rig|reach(name,(x,y,z),bend=) part|pose(rig) part|attach(rig,name) joint(rig,name)");
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -263,8 +274,24 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "scatter" => Some("scatter(part, count, seed=0, faces=)"),
         "group" => Some("group(\"parent/child\") or group(\"parent/child\", [\"a\", \"b\"])"),
         "inst" | "instance" => Some("inst(proto, at=[(x,y,z),...], rot=[(rx,ry,rz),...], scale=, group=, name=)"),
+        #[cfg(feature = "characters")]
+        _ => character_usage(name),
+        #[cfg(not(feature = "characters"))]
         _ => None,
     }
+}
+
+#[cfg(feature = "characters")]
+fn character_usage(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "skeleton" => "skeleton([(\"hips\", (x,y,z)), (\"chest\", \"hips\", (x,y,z)[, tip=(x,y,z)]), ...])",
+        "turn" => "rig | turn(\"elbow\", (rx,ry,rz)) | turn(\"elbow\", 45, axis=(1,0,0)) | turn([(name, (rx,ry,rz)), ...]) | turn(root, move=(x,y,z))",
+        "reach" => "rig | reach(\"hand\", (x,y,z), bend=(x,y,z), hold=false)",
+        "joint" => "joint(rig, \"hand\", offset=(0,0,0))",
+        "pose" => "part | pose(rig, bones=\"arm\" | [\"arm\", \"forearm\"])",
+        "attach" => "part | attach(rig, \"hand\", origin=false)",
+        _ => return None,
+    })
 }
 
 /// Progressive on-demand domain specs (loaded only when requested).
@@ -357,6 +384,19 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Segment ranges: `bevel` segs 1..8; `revolve`/`pipe` segs 3..128; `loft` segs 8..128; `torus` segs 3..96, rings 3..48; `sphere` rings 3..48\n\
              - Imports (`load`/`load_scene`): 32 MB file size, 200,000 faces, 4,096 instances, 16,384 node visits; MCP frame limit 16 MiB"
         ),
+        #[cfg(feature = "characters")]
+        "characters" | "skeleton" | "pose" => Ok(
+            "Sculta-Pipe // Characters (builds with `--features characters`). Z up, front faces -Y. Static poses, no animation:\n\
+             - `rig = skeleton([(\"hips\", (0,0,96)), (\"thigh_l\", \"hips\", (9,0,92)), (\"shin_l\", \"thigh_l\", (11,-1,50)), (\"foot_l\", \"shin_l\", (12,0,8), (12,-12,3))])` — named joints of the rest pose: the first as (name, point), the others as (name, parent, point[, tip]). Give end bones (hands, feet, head) a tip. Model the body around these points, limbs a little apart from the trunk\n\
+             - `rig | turn(\"shin_l\", (rx,ry,rz))` turns a joint and all below it, in degrees about the rest pose's X, Y, Z like `rot`; also `turn(name, 45, axis=(1,0,0))`, `turn([(name, (rx,ry,rz)), ...])`, and `turn(\"hips\", (0,0,0), move=(x,y,z))` for the first bone. Turns add up; every op returns a new skeleton\n\
+             - `rig | reach(\"hand_l\", (x,y,z), bend=(x,y,z), hold=false)` — two-bone solver: puts that joint at a point by turning the two bones above it; `bend` is the direction the elbow or knee points to; `hold=true` keeps the hand's or foot's own direction. Turn the trunk first. Warns when the point is out of reach\n\
+             - `body | pose(rig)` bends a watertight body along; colors, materials, UVs and tags stay. `pose(rig, bones=\"arm_l\")` for a limb that is a part of its own: that bone and all below\n\
+             - `dagger | attach(rig, \"hand_r\")` moves a rigid part, modelled on the rest pose, with a bone; `origin=true` for a part modelled around (0,0,0), which goes to the joint\n\
+             - `joint(rig, \"hand_r\", offset=(0,0,0))` — the posed point, for `move(...)` and paths\n\
+             - Bends up to about 120 degrees at elbows and knees, 90 at shoulders and hips, look clean. Beyond that, pose the limb alone and join it: `_trunk | pose(rig) | smooth_add(_arm | pose(rig, bones=\"arm_l\"), 4)`"
+        ),
+        #[cfg(not(feature = "characters"))]
+        "characters" => Err("the 'characters' topic needs a build with `--features characters`".into()),
         other => Err(format!("unknown spec topic '{other}' (valid: patterns, deform, curves, uv, remesh, scene, stdlib, limits)")),
     }
 }
@@ -379,6 +419,29 @@ Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(feature = "characters"))]
+    fn character_helpers_say_which_build_has_them() {
+        for script in ["rig = skeleton([(\"hips\", (0,0,0))])", "p = box(1,1,1) | pose(3)"] {
+            let err = eval_script(&mut Scene::new(), Dialect::Pipe, script).expect_err("not in this build");
+            assert!(err.contains("needs a build with `--features characters`"), "{err}");
+        }
+        assert!(spec_topic("characters").expect_err("not in this build").contains("--features characters"));
+        assert!(!SPEC_PIPE.contains("skeleton"));
+    }
+
+    #[test]
+    #[cfg(feature = "characters")]
+    fn character_helpers_are_documented_where_agents_look() {
+        assert!(SPEC_PIPE.contains("skeleton(["));
+        let topic = spec_topic("characters").expect("topic");
+        for name in ["skeleton", "turn", "reach", "joint", "pose", "attach"] {
+            assert!(topic.contains(name) && op_usage_hint(name).is_some_and(|u| u.contains(name)), "{name}");
+        }
+        let err = eval_script(&mut Scene::new(), Dialect::Pipe, "p = box(1,1,1) | psoe(3)").expect_err("typo");
+        assert!(err.contains("did you mean 'pose'"), "{err}");
+    }
 
     #[test]
     fn test_unknown_kwargs_and_clamp_warnings() {

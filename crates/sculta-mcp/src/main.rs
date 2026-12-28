@@ -97,6 +97,13 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Topics the `inspect` tool advertises.
+const TOPICS: &[&str] = &[
+    "patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits",
+    #[cfg(feature = "characters")]
+    "characters",
+];
+
 const SPEC_RESOURCE_TOPICS: &[(&str, &str)] = &[
     ("patterns", "Multi-part hero prop decomposition, contoured profiles, and visual refinement"),
     ("deform", "Deform, solidify, map_surface, noise displacement, and smooth SDF booleans"),
@@ -105,6 +112,8 @@ const SPEC_RESOURCE_TOPICS: &[(&str, &str)] = &[
     ("normals", "Smooth normals, tangents, UVs, and vertex color baking"),
     ("remesh", "Voxel remesh, topology repair, plane bisect, and asset load"),
     ("scene", "Multi-part hierarchy, assertions, lint intents, and instancing"),
+    #[cfg(feature = "characters")]
+    ("characters", "Skeletons that pose bodies, reach solver, and rigid parts on bones"),
 ];
 
 fn prompts_list() -> Value {
@@ -278,7 +287,7 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "topic": {
                         "type": "string",
-                        "enum": ["patterns", "deform", "curves", "uv", "normals", "remesh", "scene", "stdlib", "limits"],
+                        "enum": TOPICS,
                         "description": "Spec topic."
                     }
                 }

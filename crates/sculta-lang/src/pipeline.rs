@@ -18,6 +18,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::f64::consts::PI;
 
+#[cfg(feature = "characters")]
+mod character;
+
 #[derive(Default)]
 struct KwArgs(Vec<(String, Val)>);
 
@@ -1366,11 +1369,16 @@ const RENDER_SCENE_HINT: &str = " (frame a preview with the native CLI `sculta r
 const LEAN_TRANSFORM_NAMES: &[&str] = &["lean", "tilt", "slant", "skew", "shear"];
 const LEAN_TRANSFORM_HINT: &str = " (use rot(rx, ry, rz) to tilt rigidly, or | deform(\"shear\", axis=z, angle=15, dir=x) / | deform(\"bend\", axis=z, angle=30) to slant or curve geometry)";
 
+/// Helpers of the opt-in `characters` feature.
+const CHARACTER_NAMES: &[&str] = &["skeleton", "joint", "turn", "reach", "pose", "attach"];
+
 /// Deform modes called directly as functions or pipe ops (`bend` -> `bevel` without a hint).
 const DEFORM_MODE_NAMES: &[&str] = &["bend", "twist", "taper"];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
 fn unknown_name_hint(name: &str, known: &[&str]) -> String {
+    #[cfg(feature = "characters")]
+    let known = &[known, CHARACTER_NAMES].concat();
     // Meaning beats spelling: `cube` is one edit from `tube`, but it means `box`.
     match crate::repair::synonym(name) {
         Some(crate::repair::Synonym::Rename(k)) => return format!(" (did you mean '{k}'?); accepted: {}", known.join(", ")),
@@ -1378,7 +1386,9 @@ fn unknown_name_hint(name: &str, known: &[&str]) -> String {
         None => {}
     }
     let lower = name.to_lowercase();
-    let suggestion = if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
+    let suggestion = if !cfg!(feature = "characters") && CHARACTER_NAMES.contains(&lower.as_str()) {
+        return format!(" ('{lower}' is a character helper: it needs a build with `--features characters`)");
+    } else if RENDER_SCENE_NAMES.contains(&lower.as_str()) {
         RENDER_SCENE_HINT.to_string()
     } else if LEAN_TRANSFORM_NAMES.contains(&lower.as_str()) {
         LEAN_TRANSFORM_HINT.to_string()
@@ -3014,6 +3024,15 @@ impl<'a> Parser<'a> {
                     cur = self.eval_macro_call(&op_name, &mdef, call_pos, kw_args, line)?;
                     continue;
                 }
+                #[cfg(feature = "characters")]
+                if let Some(out) = character::pipe(self, &cur, &op_name, &pos_args, &kw_args, line) {
+                    first_pipe = false;
+                    pipe_certs = None;
+                    certs_stamped = false;
+                    pipe_checks = (None, None);
+                    cur = out.map_err(|e| attach_topic_usage_hint(&op_name, e))?;
+                    continue;
+                }
                 if is_sketch_pipe_op(&op_name) {
                     first_pipe = false;
                     pipe_certs = None;
@@ -4275,6 +4294,10 @@ impl<'a> Parser<'a> {
                     return Ok(Val::Mesh(Arc::new(mesh)));
                 }
             }
+        }
+        #[cfg(feature = "characters")]
+        if let Some(out) = character::call(self, name, &pos, &kw, line) {
+            return out;
         }
         let ctx = format!("line {line}: {name}()");
         if let Some(allowed) = allowed_call_kwargs(name) {
