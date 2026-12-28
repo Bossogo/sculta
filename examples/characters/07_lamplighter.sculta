@@ -1,0 +1,110 @@
+# A small figure that uses everything on the "organic characters" page at once: smooth blends that
+# keep their materials, drawing on surfaces, a skeleton, hair, creases, hanging cloth, and a preview
+# with glow and soft light.
+#
+#   cargo build --release -p sculta-cli --features characters
+#   sculta eval --strict --scene --view iso --size 1400 --render out.png examples/characters/07_lamplighter.sculta
+units("mm")
+smooth(60)
+studio(light="soft", bloom=1, background=(0.055, 0.065, 0.11))
+
+_skin = (0.90, 0.64, 0.50)
+_coat = (0.10, 0.27, 0.34)
+_brass = (0.80, 0.58, 0.25)
+
+# --- Skeleton. Left is +X, the front is -Y. ------------------------------------------------------
+_rig = skeleton([
+  ("hips", (0, 0, 96)), ("chest", "hips", (0, 0, 114)), ("neck", "chest", (0, 0, 143)), ("head", "neck", (0, -1, 152), (0, -1, 186)),
+  ("arm_l", "chest", (15, 0, 138)), ("fore_l", "arm_l", (33, 0.5, 120)), ("hand_l", "fore_l", (50, -1, 103), (56, -1.5, 97)),
+  ("arm_r", "chest", (-15, 0, 138)), ("fore_r", "arm_r", (-33, 0.5, 120)), ("hand_r", "fore_r", (-50, -1, 103), (-56, -1.5, 97)),
+  ("leg_l", "hips", (8.5, 0, 92)), ("shin_l", "leg_l", (10.5, -1, 50)), ("foot_l", "shin_l", (11.5, 0, 9), (11.5, -13, 3)),
+  ("leg_r", "hips", (-8.5, 0, 92)), ("shin_r", "leg_r", (-10.5, -1, 50)), ("foot_r", "shin_r", (-11.5, 0, 9), (-11.5, -13, 3))])
+
+# Weight on the right leg, the lantern held up in the left hand, the face turned to it.
+_pose = _rig | turn("hips", (0, 4, 6), move=(-3, 0, -0.7)) | turn([("chest", (-2, -5, 6)), ("neck", (-3, 0, 6)), ("head", (-7, 4, 12))])
+_pose = _pose | reach("foot_r", (-12, 1, 9), bend=(-0.2, -1, 0), hold=true) | reach("foot_l", (13, -10, 9), bend=(0.3, -1, 0), hold=true)
+_pose = _pose | reach("hand_l", (35, -36, 137), bend=(0.8, 0.5, -1)) | reach("hand_r", (-33, -9, 95), bend=(-1, 0.9, 0))
+
+# --- One body: coat, hands and trousers are blended, and each keeps its material. ------------------
+def limb(path, radii) = sweep(circle2d(1, segs=32), bezier(path, segs=20), scales=radii, cap="round")
+_trunk = sweep(ellipse2d(0.72, 1, segs=44), bezier([(0,0,102), (0,-1,110), (0,1,124), (0,0,139)], segs=16), scales=[12.6, 12.4, 13.4, 15.4, 12], cap="round") | mat("coat", _coat, roughness=0.8)
+_hips = sweep(ellipse2d(0.76, 1, segs=44), [(0,0,92), (0,0,101)], scales=[13.6, 13], cap="round") | mat("trousers", (0.22, 0.19, 0.22), roughness=0.9)
+_sleeve = limb([(12,0,138), (22,0.5,131), (33,0.5,120), (47,-0.7,106)], [7.0, 6.2, 5.8, 6.0, 6.8]) | mat("coat", _coat, roughness=0.8)
+_hand = limb([(42,-0.3,111), (47,-0.7,106), (51,-1,102)], [3.2, 3, 2.8]) | smooth_add(sphere(3.6, segs=32) | scale(1, 0.75, 1.5) | rot(0, -45, 0) | move(54, -1.2, 99), 1.5, voxel_size=0.4)
+ | smooth_add(capsule(1.2, 6, segs=20) | rot(38, 0, 0) | move(51.5, -4.2, 99.5), 1, voxel_size=0.35) | mat("skin", _skin, roughness=0.6)
+_arm = _sleeve | smooth_add(_hand, 0.5, voxel_size=0.35)
+_leg = limb([(8.3,0,96), (9.8,-1,74), (10.6,-1.5,50), (11.5,0.8,28), (11.5,0,6)], [8.2, 7.4, 5.8, 4.9, 3.6]) | mat("trousers", (0.22, 0.19, 0.22), roughness=0.9)
+_body = _trunk | smooth_add(_arm | mirror(x), 4, voxel_size=0.6) | smooth_add(_hips | smooth_add(_leg | mirror(x), 3, voxel_size=0.7), 2, voxel_size=0.6)
+
+# Buttons, a seam and a glowing badge are drawn onto the coat.
+_body = _body
+ | imprint([(0, 141), (0, 104)], width=0.7, color=(0.05, 0.15, 0.20))
+ | imprint([circle2d(1.1, at=(-2.8, z), segs=24) for z in [131, 124, 117, 110]], color=_brass, tag="button")
+ | imprint(regpoly2d(6, 2.6, at=(6.5, 129)), color=(0.35, 0.95, 0.85), tag="badge")
+ | mat("badge", emissive=(0.2, 0.95, 0.8), emissive_strength=2.5, faces="badge")
+
+def bend_of(a, b, c) = [joint(_pose, a), joint(_pose, b), joint(_pose, c)]
+body = _body | pose(_pose)
+ | creases(bend_of("arm_l", "fore_l", "hand_l"), count=6, seed=3) | creases(bend_of("arm_r", "fore_r", "hand_r"), count=6, seed=8)
+
+# --- Boots, belt, and the cloth that hangs from it --------------------------------------------------
+_boot = cyl(6.3, 17, z0=6, at=(11.5, 0.6, 0)) | bevel(top_rim, 1, segs=3) | add(cyl(6.9, 2.6, z0=20.6, at=(11.5, 0.6, 0)) | bevel(all, 0.5, segs=2))
+_boot = _boot | smooth_add(sphere(1, segs=32) | scale(5.6, 11, 5.6) | move(11.5, -5, 4.6), 2.5, voxel_size=0.6) | cut(box(40, 60, 10, at=(11.5, 0, -5))) | mat("leather", (0.32, 0.17, 0.10), roughness=0.5)
+boot_l = _boot | attach(_pose, "foot_l")
+boot_r = _boot | mirror(x, union=false) | attach(_pose, "foot_r")
+
+def around(a, r, z) = joint(_pose, "hips", offset=(r*sin(rad(a)), -0.76*r*cos(rad(a)), z - 96))
+belt = sweep(rect2d(1.6, 4.2, r=0.7), [around(a, 14, 105) for a in range(0, 360, 10)], closed=true) | mat("leather", (0.32, 0.17, 0.10), roughness=0.5)
+coat_tails = [around(a, 13.8, 104) for a in range(24, 338, 12)] | drape(58, folds=9, flare=13, thickness=0.9, over=[body, boot_l, boot_r], gap=0.4, seed=6)
+ | mat("coat", _coat, roughness=0.8, double_sided=true)
+collar = [joint(_pose, "neck", offset=(8.2*sin(rad(a)), 0.4 - 7.4*cos(rad(a)), -1.5 + 1.2*(1 - cos(rad(a))))) for a in range(30, 332, 15)]
+ | drape(9, folds=3, depth=0.4, flare=24, thickness=1, dir=(0, -0.1, 1), seed=2) | mat("coat", (0.14, 0.34, 0.42), roughness=0.8, double_sided=true)
+
+# --- Head: modelled around the origin, drawn on, and then put on its bone. -----------------------------
+_skull = sphere(20, segs=56) | scale(0.92, 1.02, 1.05) | move(0, 1, 6)
+_nose = sweep(circle2d(1, segs=20), [(0, -18.8, 1.5), (0, -20.8, -2), (0, -20, -3.4)], scales=[0.6, 1.5, 1.2], cap="round")
+_ear = sphere(4.5, segs=24) | scale(0.45, 0.8, 1.2) | rot(0, 12, -20) | move(18.4, 1, -1)
+_head = _skull | smooth_add(sphere(12.5, segs=48) | scale(0.92, 0.95, 0.9) | move(0, -5, -9), 10) | smooth_add(_nose, 2.5, voxel_size=0.6)
+ | smooth_add(_ear, 1.2) | smooth_add(_ear | mirror(x, union=false), 1.2) | smooth_add(cyl(6.2, 26, segs=32, at=(0, 3, -27)), 4) | mat("skin", _skin, roughness=0.6)
+
+def flip(shape) = [(-x, z) for (x, z) in shape]
+def both(shape) = [shape, flip(shape)]
+_upper = bezier([(3.4, 0.4), (4.6, 5.8), (9.6, 6.6), (11.8, 1.6)], segs=32)
+_lower = bezier([(11.8, 1.6), (9.8, -2.6), (5.2, -2.8), (3.4, 0.4)], segs=24)
+_head = _head
+ | imprint(both(_upper + _lower), tag="eye", color=(0.96, 0.95, 0.93))
+ | imprint([circle2d(3.3, at=(8.0, 1.2), segs=64), circle2d(3.3, at=(-7.0, 1.2), segs=64)], faces="eye", tag="iris", color=(0.20, 0.42, 0.20))
+ | imprint([circle2d(1.7, at=(8.1, 1.2), segs=48), circle2d(1.7, at=(-6.9, 1.2), segs=48)], faces="iris", color=(0.04, 0.05, 0.05))
+ | imprint([circle2d(0.9, at=(9.3, 2.7)), circle2d(0.9, at=(-5.7, 2.7))], color=(1, 1, 1))
+ | imprint(both(_upper), width=[0.3, 1.2, 1.6, 1.0], color=(0.16, 0.07, 0.05))
+ | imprint(both(bezier([(3.4, 9.6), (6.2, 11.6), (9.6, 10.8), (12.2, 8.0)], segs=24)), width=[1.0, 1.5, 1.0, 0], color=(0.42, 0.17, 0.08))
+ | imprint(bezier([(-3.6, -9.4), (-1.2, -11.2), (2.2, -11.2), (4.8, -8.6)], segs=32), width=[0.2, 0.8, 0.9, 0], color=(0.48, 0.17, 0.15))
+ | imprint([ellipse2d(2.4, 1.4, at=(11.2, -5.2)), ellipse2d(2.4, 1.4, at=(-11.2, -5.2))], color=(0.92, 0.55, 0.43))
+
+# Hair in four parts, each from a few guides that run from the crown to the tips.
+def guide(a, out, low) = [(-1.5*sin(rad(a)), 5 + 1.5*cos(rad(a)), 27.6), (11*sin(rad(a)), 3 - 12*cos(rad(a)), 24.4), (18.6*sin(rad(a)), 1 - 20.5*cos(rad(a)), 10), (out*sin(rad(a)), 1 - (out + 1)*cos(rad(a)), low)]
+_hair = [
+  _head | hair([guide(a, 20 + 5*abs(sin(rad(a))), -17) for a in [66, 100, 140, 180, 220, 260, 294]], count=34, clump=0.45, seed=11),
+  _head | hair([guide(a, 20.6, z) for (a, z) in [(-78, -6), (-42, 6), (-10, 10), (26, 8), (70, -4)]], count=14, clump=0.8, vary=0.3, thickness=2, seed=5),
+  _head | hair([(1, 6, 26), (5, 4, 33), (11, -1, 36), (16, -7, 32)], width=5, seed=2),
+  _head | hair([(-2, 7, 26), (-7, 9, 32), (-13, 8, 33), (-18, 4, 29)], width=4.5, seed=3)]
+
+def on_head(m) = m | scale(0.78) | move(0, -1, 171) | attach(_pose, "head")
+head = on_head(_head)
+hair_back = on_head(_hair[0]) | mat("hair", (0.60, 0.24, 0.10), roughness=0.45)
+hair_front = on_head(_hair[1]) | mat("hair", (0.60, 0.24, 0.10), roughness=0.45)
+tuft_l = on_head(_hair[2]) | mat("hair", (0.60, 0.24, 0.10), roughness=0.45)
+tuft_r = on_head(_hair[3]) | mat("hair", (0.60, 0.24, 0.10), roughness=0.45)
+
+# --- The lantern hangs straight down from the hand, whatever the pose. -------------------------------------
+_at = joint(_pose, "hand_l", offset=(4.5, -1, -6))
+_frame = cyl(7, 2, z0=-31, segs=6) | add(cone(7.6, 2, 5, segs=6, z0=-14)) | add(cyl(0.55, 16, segs=12, z0=-30), at=[(6*cos(pi*i/3), 6*sin(pi*i/3), 0) for i in range(6)])
+_ring = torus(4.4, 0.6, segs=40, rings=12) | rot(90, 0, 0) | move(0, 0, -4.6)
+lantern = _frame | add(_ring) | mat("brass", _brass, metallic=0.85, roughness=0.3) | move(_at)
+flame = sphere(3.2, segs=32) | scale(1, 1, 1.5) | move(0, 0, -21.5) | mat("flame", (1, 0.72, 0.35), emissive=(1.0, 0.52, 0.16), emissive_strength=6) | move(_at)
+
+# --- A stone with a circle of light on it ---------------------------------------------------------------------
+stone = cyl(46, 9, segs=96, z0=-9) | bevel(top_rim, 2.5, segs=4) | mat("stone", (0.34, 0.35, 0.40), roughness=0.95)
+ | imprint([circle2d(38, segs=96), circle2d(36.6, segs=96)] , dir=top, tag="rune", color=(0.35, 0.95, 0.85))
+ | imprint([[(31*cos(t), 31*sin(t)), (34.5*cos(t + 0.12), 34.5*sin(t + 0.12))] for t in [2*pi*i/18 for i in range(18)]], dir=top, width=1.1, tag="rune", color=(0.35, 0.95, 0.85))
+ | mat("rune", emissive=(0.2, 0.95, 0.8), emissive_strength=1.2, faces="rune")
