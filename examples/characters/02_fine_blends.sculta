@@ -1,0 +1,29 @@
+# Fine blends: only the seams are re-meshed, at the voxel size asked for, so a chain of small blends
+# on a large part stays quick and keeps small details such as nails and knuckles.
+# sculta eval --scene --view iso --size 1200 --aa --render out.png examples/characters/02_fine_blends.sculta
+units("mm")
+smooth(60)
+def limb(path, r0, r1) = sweep(circle2d(1, segs=24), bezier(path, segs=20), scales=[r0, (r0 + r1) * 0.52, r1], cap="round")
+def joint(r, p) = sphere(r, segs=28, at=p)
+def nail(p, tilt) = sphere(1, segs=28) | scale(2.0, 0.9, 2.7) | rotate(tilt, 0, 0) | move(p[0], p[1], p[2])
+
+# Forearm, wrist and palm, with the back of the hand toward the front (-Y).
+hand = sweep(ellipse2d(1, 0.8, segs=36), bezier([(0, 0, -56), (0, 0, -36), (0, 0, -16), (0, 0, 4)], segs=28), scales=[11.9 + 2.1 * cos(pi * min(i / 24, 1)) for i in range(29)], cap="round")
+hand = hand | smooth_add(sphere(1, segs=40) | scale(15.5, 7.5, 17) | move(0, -0.5, 16), 5, voxel_size=0.9)
+
+# Four fingers and the thumb, each with a knuckle.
+hand = hand | smooth_add(limb([(-10.5, -1, 26), (-14, -3, 38), (-16, -1, 48), (-16.5, 3, 56)], 4.0, 3.0), 2, voxel_size=0.45)
+hand = hand | smooth_add(limb([(-3.8, -1, 29), (-5, -4, 44), (-5.5, -2, 56), (-5.5, 3, 65)], 4.3, 3.2), 2, voxel_size=0.45)
+hand = hand | smooth_add(limb([(3.2, -1, 29), (4, -4, 43), (5, -2, 54), (5.5, 3, 62)], 4.2, 3.1), 2, voxel_size=0.45)
+hand = hand | smooth_add(limb([(9.8, -1, 26), (13, -3, 37), (15, -1, 45), (16, 3, 51)], 3.7, 2.7), 2, voxel_size=0.45)
+hand = hand | smooth_add(limb([(-11, 0, 8), (-21, -3, 12), (-26, -4, 22), (-27, -3, 31)], 5.4, 3.6), 3.5, voxel_size=0.55)
+hand = hand | smooth_add(joint(3.6, (-10.8, -3.6, 28)), 2, voxel_size=0.45) | smooth_add(joint(3.8, (-4, -4, 31)), 2, voxel_size=0.45)
+hand = hand | smooth_add(joint(3.7, (3.4, -4, 31)), 2, voxel_size=0.45) | smooth_add(joint(3.3, (10, -3.4, 28)), 2, voxel_size=0.45)
+
+# Nails: small, crisp hollows at a finer voxel size.
+hand = hand | vcolor(low=(0.86, 0.55, 0.42), high=(0.97, 0.72, 0.58), axis=z)
+hand = hand | smooth_cut(nail((-16.4, -0.9, 55), -25) | vcolor((0.98, 0.86, 0.80)), 0.35, voxel_size=0.2)
+hand = hand | smooth_cut(nail((-5.5, -1.2, 63.5), -27) | vcolor((0.98, 0.86, 0.80)), 0.35, voxel_size=0.2)
+hand = hand | smooth_cut(nail((5.4, -1.1, 60.5), -27) | vcolor((0.98, 0.86, 0.80)), 0.35, voxel_size=0.2)
+hand = hand | smooth_cut(nail((15.8, -0.7, 50), -27) | vcolor((0.98, 0.86, 0.80)), 0.35, voxel_size=0.2)
+hand = hand | smooth_cut(nail((-27, -7.0, 30), 2) | vcolor((0.98, 0.86, 0.80)), 0.35, voxel_size=0.2)

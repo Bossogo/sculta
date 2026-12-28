@@ -4471,6 +4471,9 @@ fn for_each_edge_run(
     }
 }
 
+/// Cosine of the angle (50 degrees) up to which an edge of a smooth blend is no feature line.
+const BLEND_CREASE_COS: f64 = 0.643;
+
 fn sharp_edges(
     mesh: &PolyMesh,
     edge_runs: Vec<(u64, u32)>,
@@ -4517,6 +4520,7 @@ fn sharp_edges(
                         }),
                     _ => false,
                 };
+                let by_default = global_planar_cos != global_curved_cos;
                 let thresh = if has_smooth_spans {
                     let c0 = cos_for(mesh.face_smooth_policy(f0).0, same_curved_surface);
                     let c1 = cos_for(mesh.face_smooth_policy(f1).0, same_curved_surface);
@@ -4526,7 +4530,12 @@ fn sharp_edges(
                 } else {
                     global_planar_cos
                 };
-                n0.dot(n1) < thresh
+                // A smooth blend has no creases of its own, only small faces that bend a lot where
+                // it is tight. An angle that was asked for still counts.
+                let in_blend = |f: usize| mesh.faces[f].tags.iter().any(|t| t.as_str() == "smooth");
+                let cos = n0.dot(n1);
+                cos < thresh
+                    && (cos < BLEND_CREASE_COS || !by_default || !(in_blend(f0) || in_blend(f1)))
             } else {
                 false
             }

@@ -1,0 +1,373 @@
+//! Removes the slivers that clipping leaves along the seam of a blend.
+//!
+//! A border point can lie arbitrarily close to its neighbors. The thin triangles there are exact,
+//! but their normals are not, and show up as short creases. So short edges are collapsed, and thin
+//! triangles without a short edge are flipped into the face across their longest edge. Both keep
+//! the mesh manifold, and neither moves a vertex of an input or turns a face noticeably.
+
+use crate::fasthash::FastSet;
+use crate::math::Vec3;
+use smallvec::SmallVec;
+
+/// Edges below this many cells are collapsed.
+const SHORT: f64 = 0.3;
+/// Faces flatter than this many cells have no reliable normal.
+const THIN: f64 = 0.1;
+/// Cosine of the largest turn a face may make.
+const TURN: f64 = 0.88;
+/// Cosine of the angle from which on two faces look creased.
+const BENT: f64 = 0.92;
+
+/// How freely a vertex moves: a lower one moves onto a higher one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Rank {
+    /// A point of the blended surface.
+    Blend,
+    /// A point inside a triangle of an input.
+    Cut,
+    /// A point on an edge of an input.
+    EdgeCut,
+    /// A vertex of an input. It stays.
+    Input,
+}
+
+/// A face, and the triangle of an input (`a` is 0, `b` is 1) it is a piece of.
+pub(super) struct Facet {
+    pub ring: SmallVec<[u32; 4]>,
+    pub from: Option<(u8, u32)>,
+}
+
+/// The blended surface and the clipped faces around it.
+pub(super) struct Seam {
+    pub verts: Vec<Vec3>,
+    pub rank: Vec<Rank>,
+    pub facets: Vec<Facet>,
+    /// Edges between these vertices that whole faces of the inputs have, lower end first.
+    pub outside: FastSet<(u32, u32)>,
+    pub h: f64,
+}
+
+/// Twice the area vector of a face.
+pub(super) fn normal(verts: &[Vec3], ring: &[u32]) -> Vec3 {
+    let at = |i: usize| verts[ring[i] as usize];
+    match ring.len() {
+        4 => (at(2) - at(0)).cross(at(3) - at(1)),
+        n => (1..n - 1).fold(Vec3::ZERO, |s, i| s + (at(i) - at(0)).cross(at(i + 1) - at(0))),
+    }
+}
+
+/// How far a face extends across its longest edge, about.
+pub(super) fn height(verts: &[Vec3], ring: &[u32], normal: Vec3) -> f64 {
+    let n = ring.len();
+    let longest = (0..n).map(|i| (verts[ring[i] as usize] - verts[ring[(i + 1) % n] as usize]).len_sq()).fold(0.0, f64::max);
+    if longest > 0.0 { normal.len() / longest.sqrt() } else { 0.0 }
+}
+
+struct Tidy<'a> {
+    seam: &'a mut Seam,
+    /// The faces around each vertex.
+    star: Vec<SmallVec<[u32; 8]>>,
+}
+
+impl Seam {
+    pub(super) fn tidy(&mut self) {
+        let mut star: Vec<SmallVec<[u32; 8]>> = vec![SmallVec::new(); self.verts.len()];
+        for (fi, f) in self.facets.iter().enumerate() {
+            f.ring.iter().for_each(|&v| star[v as usize].push(fi as u32));
+        }
+        let mut t = Tidy { seam: self, star };
+        for _ in 0..3 {
+            let collapsed = t.collapse_short();
+            let flipped = t.flip_thin();
+            if collapsed + flipped == 0 {
+                break;
+            }
+        }
+        for _ in 0..3 {
+            if t.straighten() == 0 {
+                break;
+            }
+        }
+        self.facets.retain(|f| !f.ring.is_empty());
+    }
+}
+
+impl Tidy<'_> {
+    fn collapse_short(&mut self) -> usize {
+        let limit = (SHORT * self.seam.h).powi(2);
+        let mut done = 0;
+        for fi in 0..self.seam.facets.len() {
+            let mut i = 0;
+            while i < self.seam.facets[fi].ring.len() {
+                let ring = &self.seam.facets[fi].ring;
+                let (u, v) = (ring[i], ring[(i + 1) % ring.len()]);
+                if (self.seam.verts[u as usize] - self.seam.verts[v as usize]).len_sq() < limit && (self.collapse(u, v) || self.collapse(v, u)) {
+                    done += 1;
+                    i = 0;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        done
+    }
+
+    fn next_to(&self, f: u32, v: u32) -> [u32; 2] {
+        let ring = &self.seam.facets[f as usize].ring;
+        let n = ring.len();
+        let i = ring.iter().position(|&x| x == v).unwrap_or(0);
+        [ring[(i + n - 1) % n], ring[(i + 1) % n]]
+    }
+
+    fn connected(&self, u: u32, v: u32) -> bool {
+        self.star[u as usize].iter().any(|&f| self.next_to(f, u).contains(&v)) || self.seam.outside.contains(&(u.min(v), u.max(v)))
+    }
+
+    /// Moves `u` onto `v`, its neighbor, unless that would break or bend the surface.
+    fn collapse(&mut self, u: u32, v: u32) -> bool {
+        let rank = &self.seam.rank;
+        if rank[u as usize] == Rank::Input || rank[u as usize] > rank[v as usize] {
+            return false;
+        }
+        let faces = self.star[u as usize].clone();
+        let verts = &self.seam.verts;
+        let ring_of = |f: u32| &self.seam.facets[f as usize].ring;
+
+        // Only the two faces on the edge may connect `u` and `v`, and only through a triangle may
+        // they share another neighbor.
+        let mut on_edge = 0;
+        let mut apexes: SmallVec<[u32; 2]> = SmallVec::new();
+        for &f in &faces {
+            if ring_of(f).contains(&v) {
+                on_edge += 1;
+                if !self.next_to(f, u).contains(&v) {
+                    return false;
+                }
+                if let [a, b, c] = ring_of(f)[..] {
+                    apexes.push(a ^ b ^ c ^ u ^ v);
+                }
+            }
+        }
+        if on_edge != 2 || faces.len() < 3 {
+            return false;
+        }
+        let bad_link = |w: u32| w != v && !apexes.contains(&w) && self.connected(v, w);
+        if faces.iter().any(|&f| self.next_to(f, u).into_iter().any(bad_link)) {
+            return false;
+        }
+
+        // No face may get thinner than the thinnest one was, or turn.
+        let worst = faces.iter().map(|&f| height(verts, ring_of(f), normal(verts, ring_of(f)))).fold(f64::INFINITY, f64::min);
+        let around = faces.iter().fold(Vec3::ZERO, |s, &f| s + normal(verts, ring_of(f))).normalized();
+        let thin = THIN * self.seam.h;
+        for &f in &faces {
+            let old = ring_of(f);
+            let mut new: SmallVec<[u32; 4]> = SmallVec::new();
+            for &w in old {
+                let w = if w == u { v } else { w };
+                if new.last() != Some(&w) && (new.len() < 2 || new[0] != w) {
+                    new.push(w);
+                }
+            }
+            if new.len() < 3 {
+                continue;
+            }
+            let (n0, n1) = (normal(verts, old), normal(verts, &new));
+            let (h0, h1) = (height(verts, old, n0), height(verts, &new, n1));
+            let base = if h0 > thin { n0.normalized() } else { around };
+            if h1 < worst.min(thin) || n1.dot(base) < TURN * n1.len() {
+                return false;
+            }
+        }
+
+        for &f in &faces {
+            let ring = &mut self.seam.facets[f as usize].ring;
+            if ring.contains(&v) {
+                ring.retain(|w| *w != u);
+                if ring.len() < 3 {
+                    for w in std::mem::take(ring) {
+                        self.star[w as usize].retain(|g| *g != f);
+                    }
+                }
+            } else {
+                ring.iter_mut().filter(|w| **w == u).for_each(|w| *w = v);
+                self.star[v as usize].push(f);
+            }
+        }
+        self.star[u as usize].clear();
+        true
+    }
+
+    fn flip_thin(&mut self) -> usize {
+        (0..self.seam.facets.len()).filter(|&fi| self.flip(fi as u32) || self.drop_thin(fi as u32)).count()
+    }
+
+    /// Collapses any edge of a thin triangle that lets it, the shortest first.
+    fn drop_thin(&mut self, f: u32) -> bool {
+        let verts = &self.seam.verts;
+        let [x, y, z] = self.seam.facets[f as usize].ring[..] else { return false };
+        if height(verts, &[x, y, z], normal(verts, &[x, y, z])) > THIN * self.seam.h {
+            return false;
+        }
+        let len = |a: u32, b: u32| (verts[a as usize] - verts[b as usize]).len_sq();
+        let mut edges = [(x, y), (y, z), (z, x)];
+        edges.sort_by(|p, q| len(p.0, p.1).total_cmp(&len(q.0, q.1)));
+        let limit = self.seam.h * self.seam.h;
+        edges.into_iter().filter(|&(a, b)| len(a, b) < limit).collect::<SmallVec<[_; 3]>>().into_iter().any(|(a, b)| self.collapse(a, b) || self.collapse(b, a))
+    }
+
+    /// Joins a thin triangle to the face across its longest edge, and splits both the other way.
+    fn flip(&mut self, f: u32) -> bool {
+        let verts = &self.seam.verts;
+        let [x, y, z] = self.seam.facets[f as usize].ring[..] else { return false };
+        let h0 = height(verts, &[x, y, z], normal(verts, &[x, y, z]));
+        if h0 > THIN * self.seam.h {
+            return false;
+        }
+        let len = |a: u32, b: u32| (verts[a as usize] - verts[b as usize]).len_sq();
+        let mut sides = [(x, y, z), (y, z, x), (z, x, y)];
+        sides.sort_by(|p, q| len(q.0, q.1).total_cmp(&len(p.0, p.1)));
+        let (a, b, c) = sides[0];
+        let Some(&g) = self.star[a as usize].iter().find(|&&g| g != f && self.next_to(g, b)[1] == a && self.seam.facets[g as usize].ring.contains(&b)) else {
+            return false;
+        };
+        let across = &self.seam.facets[g as usize].ring;
+        let from = self.seam.facets[g as usize].from;
+        let n_g = normal(verts, across).normalized();
+        let start = across.iter().position(|&w| w == a).unwrap_or(0);
+        // The outline of both faces: c, a, the others of g, b.
+        let outline: SmallVec<[u32; 5]> = std::iter::once(c).chain((0..across.len()).map(|i| across[(start + i) % across.len()])).collect();
+        let mut best: Option<(f64, [SmallVec<[u32; 4]>; 2])> = None;
+        for d in 2..outline.len() - 1 {
+            if self.connected(c, outline[d]) {
+                continue;
+            }
+            let parts: [SmallVec<[u32; 4]>; 2] = [outline[..=d].into(), outline[d..].iter().copied().chain([c]).collect()];
+            let worst = parts
+                .iter()
+                .map(|p| {
+                    let n = normal(verts, p);
+                    if n.dot(n_g) < TURN * n.len() { 0.0 } else { height(verts, p, n) }
+                })
+                .fold(f64::INFINITY, f64::min);
+            if worst > 1.5 * h0 && best.as_ref().is_none_or(|(w, _)| worst > *w) {
+                best = Some((worst, parts));
+            }
+        }
+        let Some((_, parts)) = best else { return false };
+        self.replace([f, g], parts, from);
+        true
+    }
+
+    /// Puts two faces with the same outline in the place of two others.
+    fn replace(&mut self, old: [u32; 2], new: [SmallVec<[u32; 4]>; 2], from: Option<(u8, u32)>) {
+        for id in old {
+            for w in std::mem::take(&mut self.seam.facets[id as usize].ring) {
+                self.star[w as usize].retain(|x| *x != id);
+            }
+        }
+        for (id, ring) in old.into_iter().zip(new) {
+            ring.iter().for_each(|&w| self.star[w as usize].push(id));
+            self.seam.facets[id as usize] = Facet { ring, from };
+        }
+    }
+
+    /// The face on the other side of the edge from `a` to `b` of a face.
+    fn across(&self, a: u32, b: u32) -> Option<u32> {
+        self.star[a as usize].iter().copied().find(|&g| self.next_to(g, a)[0] == b)
+    }
+
+    /// Splits pairs of clipped triangles the other way where that makes the surface less bent.
+    fn straighten(&mut self) -> usize {
+        let is_clipped = |f: &Facet| f.ring.len() == 3 && f.from.is_some();
+        let mut done = 0;
+        for f in 0..self.seam.facets.len() as u32 {
+            if !is_clipped(&self.seam.facets[f as usize]) {
+                continue;
+            }
+            for i in 0..3 {
+                let ring = &self.seam.facets[f as usize].ring;
+                let (a, b, c) = (ring[i], ring[(i + 1) % 3], ring[(i + 2) % 3]);
+                let Some(g) = self.across(a, b).filter(|&g| is_clipped(&self.seam.facets[g as usize])) else { continue };
+                let d = self.next_to(g, a)[1];
+                let unit = |ring: &[u32]| normal(&self.seam.verts, ring).normalized();
+                let (nf, ng) = (unit(&[a, b, c]), unit(&[b, a, d]));
+                if nf.dot(ng) > BENT || self.connected(c, d) {
+                    continue;
+                }
+                let (n0, n1) = (unit(&[c, a, d]), unit(&[d, b, c]));
+                // How bent the worst of the five edges is, before and after.
+                let beside = |a: u32, b: u32| self.across(a, b).map(|g| unit(&self.seam.facets[g as usize].ring));
+                let edges = [(beside(c, a), nf, n0), (beside(a, d), ng, n0), (beside(d, b), ng, n1), (beside(b, c), nf, n1)];
+                let mut bend = [nf.dot(ng), n0.dot(n1)];
+                for (n, old, new) in edges {
+                    let Some(n) = n else { continue };
+                    bend = [bend[0].min(n.dot(old)), bend[1].min(n.dot(new))];
+                }
+                if bend[1] > bend[0] + 0.02 {
+                    let from = self.seam.facets[f as usize].from;
+                    self.replace([f, g], [SmallVec::from_slice(&[c, a, d]), SmallVec::from_slice(&[d, b, c])], from);
+                    done += 1;
+                    break;
+                }
+            }
+        }
+        done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smallvec::smallvec;
+
+    /// A flat strip of squares with one extra point `x` close to a shared corner.
+    fn seam(x: Vec3, ranks: [Rank; 2]) -> Seam {
+        // A closed fan around vertex 0 of six points, with x between 0 and its neighbor 1.
+        let ring: Vec<Vec3> = (0..6).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_3).map(|t| Vec3::new(t.cos(), t.sin(), 0.0)).collect();
+        let mut verts = vec![Vec3::ZERO];
+        verts.extend(ring);
+        verts.push(x);
+        let mut facets: Vec<Facet> = (1..5).map(|i| Facet { ring: smallvec![0, i + 1, i + 2], from: None }).collect();
+        facets.push(Facet { ring: smallvec![0, 7, 2], from: None });
+        facets.push(Facet { ring: smallvec![7, 1, 2], from: None });
+        facets.push(Facet { ring: smallvec![0, 6, 7], from: None });
+        facets.push(Facet { ring: smallvec![7, 6, 1], from: None });
+        let mut rank = vec![Rank::Input; 8];
+        rank[0] = ranks[0];
+        rank[7] = ranks[1];
+        Seam { verts, rank, facets, outside: FastSet::default(), h: 1.0 }
+    }
+
+    #[test]
+    fn a_short_edge_collapses_onto_the_vertex_that_must_stay() {
+        let mut s = seam(Vec3::new(0.05, 0.0, 0.0), [Rank::Input, Rank::Cut]);
+        s.tidy();
+        assert_eq!(s.facets.len(), 6);
+        assert!(s.facets.iter().all(|f| f.ring.contains(&0) && !f.ring.contains(&7)));
+        let area: f64 = s.facets.iter().map(|f| normal(&s.verts, &f.ring).z).sum();
+        assert!((area - 6.0 * 0.75f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn inputs_never_move_and_long_edges_stay() {
+        let mut s = seam(Vec3::new(0.05, 0.0, 0.0), [Rank::Input, Rank::Input]);
+        s.tidy();
+        assert_eq!(s.facets.len(), 8);
+        let mut s = seam(Vec3::new(0.5, 0.0, 0.0), [Rank::Blend, Rank::Blend]);
+        s.tidy();
+        assert_eq!(s.facets.len(), 8);
+    }
+
+    #[test]
+    fn a_thin_triangle_without_a_short_edge_is_flipped() {
+        // c lies almost on the edge a-b that the triangle shares with the one below.
+        let verts = vec![Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.01, 0.0), Vec3::new(0.0, -1.0, 0.0)];
+        let facets = vec![Facet { ring: smallvec![0, 1, 2], from: None }, Facet { ring: smallvec![1, 0, 3], from: Some((1, 7)) }];
+        let mut s = Seam { verts, rank: vec![Rank::Input; 4], facets, outside: FastSet::default(), h: 1.0 };
+        s.tidy();
+        assert_eq!(s.facets.len(), 2);
+        assert!(s.facets.iter().all(|f| f.ring.contains(&2) && f.ring.contains(&3) && f.from == Some((1, 7))));
+        assert!(s.facets.iter().all(|f| normal(&s.verts, &f.ring).z > 0.9));
+    }
+}

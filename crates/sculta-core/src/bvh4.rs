@@ -2632,6 +2632,66 @@ impl Bvh4 {
         false
     }
 
+    /// [`Self::traverse_closest`] for a point, without the exits that finding the nearest triangle
+    /// has no use for. That is where smooth blends spend most of their time.
+    pub(crate) fn traverse_nearest(&self, p: Vec3, best_d2: &mut f64, mut visit_leaf: impl FnMut(&[u32], &mut f64)) {
+        let query = Aabb { min: p, max: p };
+        if !(self.f32_dist_safe && aabb_fits_f32(&query)) {
+            self.traverse_closest(&query, best_d2, false, |leaf, best| {
+                visit_leaf(leaf, best);
+                false
+            });
+            return;
+        }
+        if self.nodes.is_empty() {
+            return;
+        }
+        let zero = F32x4::splat(0.0);
+        // Both keep the squared distance to a box below the exact one.
+        let scale = F32x4::splat(1.0 - 8.0 * f32::EPSILON);
+        let [lo_x, lo_y, lo_z] = [p.x, p.y, p.z].map(|v| F32x4::splat(f64_to_f32_down(v)));
+        let [hi_x, hi_y, hi_z] = [p.x, p.y, p.z].map(|v| F32x4::splat(f64_to_f32_up(v)));
+
+        // At most three siblings wait on each of the 16 levels (see [`NodeStack`]).
+        let mut stack = [(0u32, 0.0f32); 52];
+        let mut len = 1;
+        while len > 0 {
+            len -= 1;
+            let (ni, d2) = stack[len];
+            if f64::from(d2) >= *best_d2 {
+                continue;
+            }
+            let node = &self.nodes[ni as usize];
+            let dx = (F32x4::load_slice(&node.min_x) - hi_x).max(lo_x - F32x4::load_slice(&node.max_x)).max(zero);
+            let dy = (F32x4::load_slice(&node.min_y) - hi_y).max(lo_y - F32x4::load_slice(&node.max_y)).max(zero);
+            let dz = (F32x4::load_slice(&node.min_z) - hi_z).max(lo_z - F32x4::load_slice(&node.max_z)).max(zero);
+            let d2 = (dx * dx + dy * dy + dz * dz) * scale;
+            // An empty lane is infinitely far.
+            let mut near = d2.lt(F32x4::splat(f64_to_f32_up(*best_d2))).bitmask();
+            let d2 = d2.to_array();
+            let first = len;
+            while near != 0 {
+                let lane = near.trailing_zeros() as usize;
+                near &= near - 1;
+                let (c, count) = (node.child[lane], node.count[lane]);
+                if count > 0 {
+                    if f64::from(d2[lane]) < *best_d2 {
+                        visit_leaf(&self.indices[c as usize..(c + count) as usize], best_d2);
+                    }
+                    continue;
+                }
+                // The nearest child ends up on top.
+                let mut at = len;
+                while at > first && stack[at - 1].1 < d2[lane] {
+                    stack[at] = stack[at - 1];
+                    at -= 1;
+                }
+                stack[at] = (c, d2[lane]);
+                len += 1;
+            }
+        }
+    }
+
     /// Dual-tree branch-and-bound closest-pair traversal between `self` and `other`.
     /// Visits leaf pairs `(leaf_a, leaf_b)` in best-first lower-bound order, pruning any subtree
     /// pair whose conservative squared AABB distance is `>= *best_d2`. Stops immediately when
