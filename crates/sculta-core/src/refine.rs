@@ -118,6 +118,19 @@ impl Refiner {
         }
     }
 
+    /// Those of the wanted edges that run along narrow strips. Halving all edges of a strip would
+    /// leave ever thinner needles. Halving just these, followed by [`Self::even_out`], cuts across.
+    pub fn along_strips(&self, wanted: &[Edge], verts: &[Vec3]) -> Vec<(Edge, Vec3)> {
+        let len = |(a, b): Edge| (verts[a] - verts[b]).len();
+        let in_strip = |e: Edge, fi: usize| {
+            let f = &self.faces[fi];
+            let short = edges_of(f).map(len).fold(f64::INFINITY, f64::min);
+            f.verts.len() == 3 && len(e) > 3.0 * short && longest(f, &len) != e
+        };
+        let on = |e: &Edge| self.on.get(e).map_or(&[][..], |on| on);
+        wanted.iter().filter(|&e| on(e).len() == 2 && on(e).iter().all(|&fi| in_strip(*e, fi))).map(|&e| (e, self.bulge(e, verts))).collect()
+    }
+
     /// All edges to split along with the wanted ones, each with how far its middle bulges off the
     /// straight line. `len` is the length of an edge.
     pub fn spread(&mut self, wanted: impl IntoIterator<Item = Edge>, verts: &[Vec3], len: impl Fn(Edge) -> f64) -> Vec<(Edge, Vec3)> {
@@ -141,8 +154,8 @@ impl Refiner {
         split.into_iter().map(|e| (e, self.bulge(e, verts))).collect()
     }
 
-    /// Splits edges at the given new corners, after [`Self::spread`] has found all of them. Returns
-    /// the faces that came out of it.
+    /// Splits edges at the given new corners, after [`Self::spread`] or [`Self::along_strips`] has
+    /// found all of them. Returns the faces that came out of it.
     pub fn split(&mut self, middle: &EdgeMap<usize>, len: impl Fn(Edge) -> f64) -> Vec<usize> {
         let mut touched: Vec<usize> = middle.keys().filter_map(|e| self.on.get(e)).flatten().copied().collect();
         touched.sort_unstable();
@@ -150,12 +163,85 @@ impl Refiner {
         let before = self.faces.len();
         for &fi in &touched {
             let f = &self.faces[fi];
-            let first = longest(f, &len);
+            let first = longest(f, &|e| if middle.contains_key(&e) { len(e) } else { -1.0 });
             let a = edges_of(f).position(|e| e == first).unwrap_or(0);
             self.halve(fi, a, middle);
         }
         touched.extend(before..self.faces.len());
         touched
+    }
+
+    /// Swaps edges between two triangles for the one between their other corners, wherever that makes
+    /// for less thin triangles and neither the shape nor the look of the surface changes.
+    pub fn even_out(&mut self, among: &[usize], verts: &[Vec3]) {
+        for _ in 0..4 {
+            let mut any = false;
+            for &fi in among {
+                let edges: SmallVec<[Edge; 4]> = edges_of(&self.faces[fi]).collect();
+                any |= edges.len() == 3 && edges.into_iter().any(|e| self.swap(e, verts));
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+
+    fn swap(&mut self, e: Edge, verts: &[Vec3]) -> bool {
+        let Some(&[fi, gi]) = self.on.get(&e).map(|on| &on[..]) else { return false };
+        let (f, g) = (&self.faces[fi], &self.faces[gi]);
+        let (Some(i), Some(k)) = (edges_of(f).position(|x| x == e), edges_of(g).position(|x| x == e)) else { return false };
+        if f.verts.len() != 3 || g.verts.len() != 3 {
+            return false;
+        }
+        // Corners in `f`: a, b, c. In `g`: b, a, d.
+        let ([a, b, c], [b2, a2, d]) = ([i, (i + 1) % 3, (i + 2) % 3], [k, (k + 1) % 3, (k + 2) % 3]);
+        let (vc, vd) = (f.verts[c], g.verts[d]);
+        if f.verts[a] != g.verts[a2] || vc == vd || self.on.get(&edge_key(vc, vd)).is_some_and(|on| !on.is_empty()) {
+            return false;
+        }
+        let [pa, pb, pc, pd] = [f.verts[a], f.verts[b], vc, vd].map(|v| verts[v]);
+        // The two angles across the edge add up to more than half a turn.
+        let cot = |at: Vec3| (pa - at).dot(pb - at) / (pa - at).cross(pb - at).len().max(1e-300);
+        if cot(pc) + cot(pd) > -1e-6 {
+            return false;
+        }
+        // Where both edges pass each other, the surface moves from one to the other. Not by more than
+        // a small part of the new edge, or a fold would lose its corner.
+        let across = (pb - pa).cross(pd - pc);
+        if ((pc - pa).dot(across)).abs() > 0.04 * across.len() * (pd - pc).len() {
+            return false;
+        }
+        let side = |a: Vec3, b: Vec3, c: Vec3| (b - a).cross(c - a);
+        let old = side(pa, pb, pc) + side(pb, pa, pd);
+        if [side(pc, pa, pd), side(pd, pb, pc)].iter().any(|n| n.dot(old) <= 0.9 * n.len() * old.len()) {
+            return false;
+        }
+        fn same<const N: usize>(p: &[[f32; N]], q: &[[f32; N]], at: [(usize, usize); 2]) -> bool {
+            p.len() == q.len() && (p.is_empty() || at.iter().all(|&(i, k)| p.get(i) == q.get(k)))
+        }
+        let at = [(a, a2), (b, b2)];
+        let (nf, ng) = (self.normals.get(fi).map_or(&[][..], |n| n), self.normals.get(gi).map_or(&[][..], |n| n));
+        let look = |f: &Face| (f.mat_id, f.op_id, f.surface);
+        let alike = look(f) == look(g) && f.tags == g.tags && same(&f.uvs, &g.uvs, at) && same(&f.colors, &g.colors, at);
+        if !alike || nf.len() != ng.len() || (!nf.is_empty() && at.iter().any(|&(i, k)| nf[i].dot(ng[k]) < 0.99)) {
+            return false;
+        }
+        // Both as one face with the corners a, d, b, c.
+        fn around<T: Copy>(p: &[T], q: &[T], [a, b, c]: [usize; 3], d: usize) -> [Option<T>; 4] {
+            [p.get(a), q.get(d), p.get(b), p.get(c)].map(|x| x.copied())
+        }
+        let ring = [f.verts[a], vd, f.verts[b], vc];
+        let both = Face {
+            verts: SmallVec::from_slice(&ring),
+            uvs: around(&f.uvs, &g.uvs, [a, b, c], d).into_iter().flatten().collect(),
+            colors: around(&f.colors, &g.colors, [a, b, c], d).into_iter().flatten().collect(),
+            ..f.clone()
+        };
+        let both = (both, around(nf, ng, [a, b, c], d).into_iter().flatten().collect());
+        for (fi, t) in [(fi, [3, 0, 1]), (gi, [1, 2, 3])] {
+            self.put(&mut Some(fi), &both, t.map(|c| (c, c, 0.0)), t.map(|c| ring[c]));
+        }
+        true
     }
 
     /// How far an edge bulges off its middle. Where its faces see it differently, the least counts:
@@ -253,5 +339,85 @@ impl Refiner {
                 self.put(&mut at, &old, p.map(|x| x.0), p.map(|x| x.1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two triangles that share the long diagonal of a flat, narrow kite.
+    fn kite() -> (Vec<Face>, Vec<Vec3>) {
+        let verts = vec![Vec3::new(-5.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)];
+        let face = |ring: [usize; 3]| Face { uvs: ring.map(|v| [verts[v].x as f32, verts[v].y as f32]).to_vec(), ..Face::new(&ring[..], 0, 0) };
+        (vec![face([0, 1, 2]), face([2, 3, 0])], verts)
+    }
+
+    #[test]
+    fn a_long_edge_gives_way_to_a_short_one_and_uvs_follow() {
+        let (faces, verts) = kite();
+        let mut work = Refiner::new(faces, Vec::new());
+        work.even_out(&[0, 1], &verts);
+        for f in &work.faces {
+            assert!(f.verts.contains(&1) && f.verts.contains(&3), "{:?}", f.verts);
+            for (&v, uv) in f.verts.iter().zip(&f.uvs) {
+                assert_eq!([verts[v].x as f32, verts[v].y as f32], *uv);
+            }
+            let [a, b, c] = [0, 1, 2].map(|i| verts[f.verts[i]]);
+            assert!((b - a).cross(c - a).z > 0.0, "still faces up");
+        }
+        let edges = work.faces.clone();
+        work.even_out(&[0, 1], &verts);
+        assert!(work.faces.iter().zip(&edges).all(|(a, b)| a.verts == b.verts), "and stays that way");
+    }
+
+    #[test]
+    fn edges_between_different_faces_stay() {
+        let stays = |change: fn(&mut [Face], &mut [Vec3])| {
+            let (mut faces, mut verts) = kite();
+            change(&mut faces, &mut verts);
+            let mut work = Refiner::new(faces, Vec::new());
+            work.even_out(&[0, 1], &verts);
+            work.faces[0].verts.contains(&0) && work.faces[0].verts.contains(&2)
+        };
+        assert!(!stays(|_, _| ()));
+        assert!(stays(|f, _| f[0].mat_id = 1), "another material");
+        assert!(stays(|f, _| f[0].add_tag("a")), "another tag");
+        assert!(stays(|f, _| f[0].uvs[0] = [9.0, 9.0]), "a seam");
+        assert!(stays(|_, v| v[3] = Vec3::new(0.0, 0.0, 1.0)), "a fold");
+    }
+
+    #[test]
+    fn a_narrow_strip_is_cut_across_only() {
+        // A closed tube of ten strips, each 20 long and about 0.6 wide.
+        let n = 10;
+        let ring = |z: f64| (0..n).map(move |i| f64::from(i) * std::f64::consts::TAU / f64::from(n)).map(move |a| Vec3::new(a.cos(), a.sin(), z));
+        let mut verts: Vec<Vec3> = ring(0.0).chain(ring(20.0)).collect();
+        let n = n as usize;
+        let mut faces: Vec<Face> = Vec::new();
+        for i in 0..n {
+            let k = (i + 1) % n;
+            faces.push(Face::new(&[i, k, n + k][..], 0, 0));
+            faces.push(Face::new(&[i, n + k, n + i][..], 0, 0));
+        }
+        faces.push(Face::new((0..n).rev().collect::<SmallVec<[usize; 4]>>(), 0, 0));
+        faces.push(Face::new((n..2 * n).collect::<SmallVec<[usize; 4]>>(), 0, 0));
+        let mut work = Refiner::new(faces, Vec::new());
+        for round in 1..=3 {
+            let wanted: Vec<Edge> = work.faces.iter().flat_map(edges_of).filter(|&(a, b)| (verts[a] - verts[b]).len() > 3.0).collect::<FastSet<_>>().into_iter().collect();
+            let mut middle: EdgeMap<usize> = EdgeMap::default();
+            for (e, _) in work.along_strips(&wanted, &verts) {
+                middle.insert(e, verts.len());
+                verts.push((verts[e.0] + verts[e.1]) * 0.5);
+            }
+            let changed = work.split(&middle, |(a, b)| (verts[a] - verts[b]).len());
+            work.even_out(&changed, &verts);
+            // Twice as many pieces in every strip, two triangles each.
+            assert_eq!(work.faces.len(), 2 + 2 * n * (1 << round), "round {round}");
+        }
+        let mut m = PolyMesh::new();
+        m.verts = verts;
+        m.faces = work.faces;
+        assert!(crate::MeshInvariants::compute(&m).watertight);
     }
 }

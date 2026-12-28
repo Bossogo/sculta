@@ -13,6 +13,7 @@ sculta eval --scene --view iso --size 1200 --aa --render out.png examples/charac
 | [Drawing on surfaces](#drawing-on-surfaces) | Yes |
 | [Glow and soft light](#glow-and-soft-light) | Yes |
 | [Skeletons](#skeletons) | No. Build with `--features characters` |
+| [Hair and cloth](#hair-and-cloth) | No. Build with `--features characters` |
 
 ## Smooth blends
 
@@ -172,3 +173,71 @@ Poses are static. There is no animation and no skinned glTF export.
 [`03_skeleton_pose.sculta`](../../examples/characters/03_skeleton_pose.sculta) models one body and shows it in the rest pose and in a lunge, with boots on its feet and a dagger in its hand.
 
 ![One body in its rest pose and in a lunge](../../examples/characters/03_skeleton_pose.png)
+
+## Hair and cloth
+
+Three helpers for the parts that take the most hand work. They follow rules, not physics: nothing falls or collides, and the same `seed` always gives the same result. They are in the same Cargo feature as skeletons.
+
+### Hair
+
+```text
+hair = head | hair([
+  [(-3, -1, 80), (-14, -9, 74), (-19, -12, 58), (-21, -10, 40)],
+  [(0, -2, 80), (0, -14, 76), (0, -22, 62)],
+  [(3, -1, 80), (14, -9, 74), (19, -12, 58), (21, -10, 40)]], count=20, clump=0.6, seed=3)
+ | mat("hair", color=(0.24, 0.12, 0.10))
+```
+
+A guide is a list of points from the root of a lock to its tip. Put guides side by side, and the locks fill the space between them. Where a guide runs near the head, the locks lie on the scalp across their whole width, so a guide only has to be roughly right. Where it leaves the head, they follow it. All locks come out joined into one watertight part, and the head stays as it is.
+
+| Argument | |
+| --- | --- |
+| `count=12` | How many locks, up to 512. A single guide makes one lock |
+| `clump=0.4`, `clumps=` | How far the tips of neighboring locks run together, 0 to 1, and into how many clumps. One for every four locks without `clumps` |
+| `length=1` | Length in lengths of the guides. Beyond the end of a guide a lock goes straight on |
+| `vary=0.2` | How different the locks are in length, width and place, 0 to 1 |
+| `seed=0` | Another number gives another variant |
+| `width=`, `thickness=` | Size of a lock at its widest. By default wide enough to leave no gaps, and a quarter of that thick |
+| `closed=true` | Guides all around the head: the gap from the last to the first is filled as well |
+| `segs=18` | Pieces along a lock |
+
+Bangs, sides and back look best as separate calls with their own guides. Guides that lie on opposite sides of the head need others between them. 20 locks take about 0.1 s.
+
+### Creases
+
+```text
+bend = [joint(rig, "arm_l"), joint(rig, "fore_l"), joint(rig, "hand_l")]
+sleeve = sleeve | pose(rig) | creases(bend, count=6, seed=5)
+```
+
+Presses folds into a bent sleeve or trouser leg. They meet on the inside of the bend, spread around the limb like a fan, and fade out where the cloth is taut. The three points are the middle of the limb above the bend, at it, and below it. They can come from a skeleton or be typed in.
+
+- `depth=` is the depth of the deepest crease. Without it, a sharper bend gets deeper ones. `reach=` is how far from the joint they end, by default three times the radius of the limb.
+- `faces="sleeve"` presses only into faces with that tag, so a sleeve that is painted onto a body keeps its border.
+- Both sides of a thin sleeve move alike, so it keeps its thickness.
+- Paint, materials, UVs and tags stay. Faces are split where creases need them: expect 10,000 to 40,000 for one elbow.
+
+### Hanging cloth
+
+```text
+skirt = [(12*sin(2*pi*i/16), -9*cos(2*pi*i/16), 73) for i in range(16)]
+ | drape(33, folds=13, flare=20, thickness=0.8, over=body, seed=3, closed=true)
+```
+
+Hangs a panel from a line of points: a cape or the tail of a coat from an open line, a skirt from a closed one. The folds start flat at the line and are deepest at the hem.
+
+| Argument | |
+| --- | --- |
+| length (first) | How far it hangs down |
+| `folds=8`, `depth=` | How many folds, and how far they stand out at the hem. By default a third of the space there is for each |
+| `flare=0` | Degrees by which the cloth leans outward |
+| `over=` | A part, or a list of parts, that the cloth must keep off. Where they stand out, it lies over them |
+| `gap=0`, `thickness=` | Space between the cloth and those parts, and how thick the cloth is |
+| `dir=(0, 0, -1)` | Where it hangs to. Tilt it for wind |
+| `closed=false`, `seed=0` | Joins the last point to the first; another variant |
+
+When folds would run into each other, both cloth helpers make them shallower and say so in a warning.
+
+[`06_hair_and_cloth.sculta`](../../examples/characters/06_hair_and_cloth.sculta) shows all three.
+
+![A head with hair, a creased sleeve, and a figure with a cape over a skirt](../../examples/characters/06_hair_and_cloth.png)

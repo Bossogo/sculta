@@ -1372,7 +1372,7 @@ const LEAN_TRANSFORM_NAMES: &[&str] = &["lean", "tilt", "slant", "skew", "shear"
 const LEAN_TRANSFORM_HINT: &str = " (use rot(rx, ry, rz) to tilt rigidly, or | deform(\"shear\", axis=z, angle=15, dir=x) / | deform(\"bend\", axis=z, angle=30) to slant or curve geometry)";
 
 /// Helpers of the opt-in `characters` feature.
-const CHARACTER_NAMES: &[&str] = &["skeleton", "joint", "turn", "reach", "pose", "attach"];
+const CHARACTER_NAMES: &[&str] = &["skeleton", "joint", "turn", "reach", "pose", "attach", "hair", "creases", "drape"];
 
 /// Deform modes called directly as functions or pipe ops (`bend` -> `bevel` without a hint).
 const DEFORM_MODE_NAMES: &[&str] = &["bend", "twist", "taper"];
@@ -2971,7 +2971,8 @@ impl<'a> Parser<'a> {
                 self.last_fresh_certs = None;
                 None
             };
-            let head_ident: Option<String> = if self.pos == head_start + 1 {
+            #[cfg_attr(not(feature = "characters"), expect(unused_mut, reason = "only a character helper changes it"))]
+            let mut head_ident: Option<String> = if self.pos == head_start + 1 {
                 if let Tok::Ident(ref id) = self.toks[head_start].0 {
                     Some(id.clone())
                 } else {
@@ -3037,6 +3038,10 @@ impl<'a> Parser<'a> {
                     certs_stamped = false;
                     pipe_checks = (None, None);
                     cur = out.map_err(|e| attach_topic_usage_hint(&op_name, e))?;
+                    if op_name == "hair" {
+                        // Hair is a part of its own: the head it grows on stays in the scene.
+                        head_ident = None;
+                    }
                     continue;
                 }
                 if is_sketch_pipe_op(&op_name) {

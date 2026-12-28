@@ -1,9 +1,10 @@
 //! Script side of the opt-in character helpers: `skeleton`, `turn`, `reach`, `joint`, `pose` and
-//! `attach`. A skeleton is an ordinary list value, so variables, macros and saved sessions need to
+//! `attach`, `hair`, `creases` and `drape`. A skeleton is an ordinary list value, so variables, macros and saved sessions need to
 //! know nothing about it.
 
-use super::{check_allowed_kwargs, check_positional_count, Arc, KwArgs, NamedArgs, Parser, Val, Vec3};
-use sculta_character::{skin, Reach, Rig, Rotation};
+use super::{check_allowed_kwargs, check_positional_count, Arc, FaceSelector, KwArgs, NamedArgs, Parser, PolyMesh, Val, Vec3};
+use sculta_character::cloth::{self, Creases, Drape};
+use sculta_character::{skin, Hair, Reach, Rig, Rotation};
 
 /// First item of the list that stands for a skeleton.
 const MARK: &str = "skeleton";
@@ -77,16 +78,19 @@ fn skeleton(bones: &Val, ctx: &str) -> Result<Rig, String> {
     Ok(rig)
 }
 
-/// The arguments an operation takes, how many of them by position, and whether it turns a skeleton
-/// into another one. `None` for names that are not a character helper.
-fn signature(name: &str) -> Option<(&'static [&'static str], usize, bool)> {
+/// The arguments an operation takes, how many of them by position, and what it works on. `None` for
+/// names that are not a character helper.
+fn signature(name: &str) -> Option<(&'static [&'static str], usize, &'static str)> {
     Some(match name {
-        "skeleton" => (&["bones"], 1, false),
-        "joint" => (&["rig", "name", "offset"], 3, false),
-        "turn" => (&["name", "by", "axis", "move"], 2, true),
-        "reach" => (&["name", "to", "bend", "hold"], 2, true),
-        "pose" => (&["rig", "bones"], 2, false),
-        "attach" => (&["rig", "name", "origin"], 2, false),
+        "skeleton" => (&["bones"], 1, ""),
+        "joint" => (&["rig", "name", "offset"], 3, ""),
+        "turn" => (&["name", "by", "axis", "move"], 2, "skeleton"),
+        "reach" => (&["name", "to", "bend", "hold"], 2, "skeleton"),
+        "pose" => (&["rig", "bones"], 2, "part"),
+        "attach" => (&["rig", "name", "origin"], 2, "part"),
+        "hair" => (&["guides", "count", "width", "thickness", "clump", "clumps", "length", "vary", "seed", "closed", "segs"], 1, "scalp"),
+        "creases" => (&["limb", "count", "depth", "reach", "seed", "faces"], 1, "part"),
+        "drape" => (&["length", "folds", "depth", "flare", "thickness", "over", "gap", "dir", "seed", "closed"], 1, "line of points"),
         _ => return None,
     })
 }
@@ -94,7 +98,7 @@ fn signature(name: &str) -> Option<(&'static [&'static str], usize, bool)> {
 /// Runs a character helper written as a call, such as `joint(rig, "hand")` or `pose(body, rig)`.
 /// `None` when `name` is something else.
 pub(super) fn call(p: &mut Parser<'_>, name: &str, pos: &[Val], kw: &KwArgs, line: usize) -> Option<Result<Val, String>> {
-    let (allowed, max, _) = signature(name)?;
+    let (allowed, max, on) = signature(name)?;
     let ctx = format!("line {line}: {name}()");
     if matches!(name, "skeleton" | "joint") {
         let run = || {
@@ -114,14 +118,14 @@ pub(super) fn call(p: &mut Parser<'_>, name: &str, pos: &[Val], kw: &KwArgs, lin
     }
     let (first, rest) = match pos.split_first() {
         Some((first, rest)) => (first.clone(), rest),
-        None => return Some(Err(format!("{ctx}: missing the {} to work on", if name.starts_with(['t', 'r']) { "skeleton" } else { "part" }))),
+        None => return Some(Err(format!("{ctx}: missing the {on} to work on"))),
     };
     pipe(p, &first, name, rest, kw, line)
 }
 
 /// Runs a character helper with `|` in front of it. `None` when `name` is something else.
 pub(super) fn pipe(p: &mut Parser<'_>, cur: &Val, name: &str, pos: &[Val], kw: &KwArgs, line: usize) -> Option<Result<Val, String>> {
-    let (allowed, max, on_rig) = signature(name)?;
+    let (allowed, max, _) = signature(name)?;
     let ctx = format!("line {line}: | {name}()");
     if matches!(name, "skeleton" | "joint") {
         return Some(Err(format!("{ctx}: call it as {name}(...), not after '|'")));
@@ -129,7 +133,137 @@ pub(super) fn pipe(p: &mut Parser<'_>, cur: &Val, name: &str, pos: &[Val], kw: &
     if let Err(e) = check_allowed_kwargs(kw, allowed, &ctx).and_then(|()| check_positional_count(pos.len(), Some(max), Some(allowed), &ctx)) {
         return Some(Err(e));
     }
-    Some(if on_rig { change(p, cur, name, pos, kw, &ctx) } else { follow(p, cur, name, pos, kw, &ctx) })
+    Some(match name {
+        "turn" | "reach" => change(p, cur, name, pos, kw, &ctx),
+        "hair" => hair(p, cur, pos, kw, &ctx),
+        "creases" => creases(p, cur, pos, kw, &ctx),
+        "drape" => drape(p, cur, pos, kw, &ctx),
+        _ => follow(p, cur, name, pos, kw, &ctx),
+    })
+}
+
+/// A whole number that is not negative.
+fn whole(v: &Val, name: &str, ctx: &str) -> Result<usize, String> {
+    let n = v.as_num(ctx)?;
+    if n.fract() != 0.0 || !(0.0..=1e6).contains(&n) {
+        return Err(format!("{ctx}: {name} must be a whole number, not {n}"));
+    }
+    Ok(n as usize)
+}
+
+fn number(kw: &KwArgs, name: &str, ctx: &str) -> Result<Option<f64>, String> {
+    kw.get(name).map(|v| v.as_num(ctx)).transpose()
+}
+
+fn seed(kw: &KwArgs, ctx: &str) -> Result<u64, String> {
+    Ok(number(kw, "seed", ctx)?.unwrap_or(0.0).to_bits())
+}
+
+/// Refuses a result that is larger than a part may be.
+fn part(p: &Parser<'_>, out: PolyMesh, ctx: &str) -> Result<Val, String> {
+    let max = p.scene.max_faces_per_part;
+    if out.faces.len() > max {
+        return Err(format!("{ctx}: the result has {} faces, more than the limit of {max}", out.faces.len()));
+    }
+    Ok(Val::Mesh(Arc::new(out)))
+}
+
+fn shallower(p: &mut Parser<'_>, depth: Option<f64>, ctx: &str) {
+    if let Some(depth) = depth {
+        p.scene.push_warning(format!("{ctx}: the folds would run into each other, so their depth is {depth:.3} instead"));
+    }
+}
+
+/// `scalp | hair([guide, ...])`
+fn hair(p: &mut Parser<'_>, cur: &Val, pos: &[Val], kw: &KwArgs, ctx: &str) -> Result<Val, String> {
+    let scalp = p.mesh_or_union(cur.clone(), ctx)?;
+    let shape = || format!("{ctx}: expected a list of guide curves, each a list of points (x,y,z) from root to tip");
+    let Some(Val::List(items)) = kw.get("guides").or(pos.first()) else { return Err(shape()) };
+    // One guide may come without a list around it.
+    let is_curve = |v: &Val| matches!(v, Val::List(points) if points.len() > 1 && points.iter().all(|q| q.as_vec3(ctx).is_ok()));
+    let one = is_curve(kw.get("guides").or(pos.first()).ok_or_else(shape)?);
+    let guides = if one {
+        vec![items.iter().map(|q| q.as_vec3(ctx)).collect::<Result<Vec<_>, _>>()?]
+    } else {
+        items.iter().map(|g| if is_curve(g) { g.as_vec3_list(ctx) } else { Err(shape()) }).collect::<Result<_, _>>()?
+    };
+    let mut h = Hair { width: number(kw, "width", ctx)?, thickness: number(kw, "thickness", ctx)?, seed: seed(kw, ctx)?, ..Hair::default() };
+    if one {
+        h.count = 1;
+    }
+    for (name, to) in [("count", &mut h.count), ("segs", &mut h.segs)] {
+        if let Some(v) = kw.get(name) {
+            *to = whole(v, name, ctx)?;
+        }
+    }
+    if h.count > 512 || h.segs > 128 {
+        return Err(format!("{ctx}: at most 512 locks of 128 segs at once"));
+    }
+    h.clumps = kw.get("clumps").map(|v| whole(v, "clumps", ctx)).transpose()?;
+    for (name, to) in [("clump", &mut h.clump), ("length", &mut h.length), ("vary", &mut h.vary)] {
+        if let Some(v) = number(kw, name, ctx)? {
+            *to = v;
+        }
+    }
+    h.closed = kw.get("closed").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false);
+    let out = sculta_character::hair(&scalp, &guides, &h).map_err(|e| format!("{ctx}: {e}"))?;
+    part(p, out, ctx)
+}
+
+/// `sleeve | creases([shoulder, elbow, hand])`
+fn creases(p: &mut Parser<'_>, cur: &Val, pos: &[Val], kw: &KwArgs, ctx: &str) -> Result<Val, String> {
+    let of = |e: String| format!("{ctx}: {e}");
+    let mesh = p.mesh_or_union(cur.clone(), ctx)?;
+    let limb = kw.get("limb").or(pos.first()).ok_or_else(|| format!("{ctx}: which bend? give [above, bend, below], three points in the middle of the limb"))?.as_vec3_list(ctx)?;
+    let limb = <[Vec3; 3]>::try_from(limb).map_err(|_| format!("{ctx}: expected three points: [above, bend, below]"))?;
+    let mut c = Creases { depth: number(kw, "depth", ctx)?, reach: number(kw, "reach", ctx)?, seed: seed(kw, ctx)?, ..Creases::default() };
+    if let Some(v) = kw.get("count") {
+        c.count = whole(v, "count", ctx)?;
+    }
+    // Only corners with chosen faces all around them move, so that the border of a sleeve stays.
+    let mut fixed = vec![false; mesh.verts.len()];
+    if let Some(v) = kw.get("faces") {
+        let chosen = FaceSelector::parse_simple(v.as_str(ctx)?).map_err(of)?.select(&mesh);
+        let mut inside = vec![false; mesh.faces.len()];
+        chosen.into_iter().for_each(|f| inside[f] = true);
+        for (f, _) in mesh.faces.iter().zip(inside).filter(|(_, inside)| !inside) {
+            f.verts.iter().for_each(|&v| fixed[v] = true);
+        }
+    }
+    let (out, depth) = cloth::creases(&mesh, limb, &c, &fixed).map_err(of)?;
+    shallower(p, depth, ctx);
+    part(p, out, ctx)
+}
+
+/// `[(x,y,z), ...] | drape(40)`
+fn drape(p: &mut Parser<'_>, cur: &Val, pos: &[Val], kw: &KwArgs, ctx: &str) -> Result<Val, String> {
+    let line = match cur {
+        Val::List(_) if !is_rig(cur) => cur.as_vec3_list(ctx)?,
+        _ => return Err(format!("{ctx}: works on the line the cloth hangs from: [(x,y,z), ...] | drape(length)")),
+    };
+    // Several bodies stay apart: joining them just to measure distances would be slow.
+    let over = match kw.get("over") {
+        None => Vec::new(),
+        Some(Val::List(parts)) => parts.iter().map(|v| p.mesh_or_union(v.clone(), ctx)).collect::<Result<_, _>>()?,
+        Some(v) => vec![p.mesh_or_union(v.clone(), ctx)?],
+    };
+    let length = kw.get("length").or(pos.first()).ok_or_else(|| format!("{ctx}: how long? drape(length)"))?.as_num(ctx)?;
+    let get = |name: &str, or: f64| number(kw, name, ctx).map(|v| v.unwrap_or(or));
+    let first_is_last = line.len() > 3 && (line[0] - line[line.len() - 1]).len() < 1e-9;
+    let d = Drape {
+        length,
+        folds: kw.get("folds").map(|v| whole(v, "folds", ctx)).transpose()?.unwrap_or(8),
+        depth: number(kw, "depth", ctx)?,
+        flare: get("flare", 0.0)?,
+        thickness: get("thickness", 0.02 * length)?,
+        dir: kw.get("dir").map(|v| v.as_vec3(ctx)).transpose()?.unwrap_or(-Vec3::Z),
+        gap: get("gap", 0.0)?,
+        seed: seed(kw, ctx)?,
+        closed: kw.get("closed").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(first_is_last),
+    };
+    let (out, depth) = cloth::drape(&line, &over.iter().map(|m| &**m).collect::<Vec<_>>(), &d).map_err(|e| format!("{ctx}: {e}"))?;
+    shallower(p, depth, ctx);
+    part(p, out, ctx)
 }
 
 /// `turn` and `reach`.
@@ -226,9 +360,5 @@ fn follow(p: &mut Parser<'_>, cur: &Val, name: &str, pos: &[Val], kw: &KwArgs, c
         }
         p.scene.push_warning(e);
     }
-    let max = p.scene.max_faces_per_part;
-    if out.faces.len() > max {
-        return Err(format!("{ctx}: the posed part has {} faces, more than the limit of {max}", out.faces.len()));
-    }
-    Ok(Val::Mesh(Arc::new(out)))
+    part(p, out, ctx)
 }

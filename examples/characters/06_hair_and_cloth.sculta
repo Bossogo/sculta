@@ -1,0 +1,54 @@
+# Hair that grows along a few guide curves, creases in a sleeve around a bent elbow, and a skirt
+# and a cape that hang in folds.
+#
+#   cargo build --release -p sculta-cli --features characters
+#   sculta eval --strict --scene --render hair.png --view iso examples/characters/06_hair_and_cloth.sculta
+units("mm")
+
+# --- A head with hair -------------------------------------------------------------------------
+_skin = (0.93, 0.72, 0.58)
+head = sphere(20, segs=48, rings=32) | scale(0.9, 1, 1.1) | move(0, 0, 60)
+ | smooth_add(sphere(9) | move(0, -8, 43), 9)
+ | smooth_add(cyl(7, 46, segs=32, z0=0) | move(0, 3, 0), 6)
+ | smooth_add(sphere(2.6) | move(0, -20.5, 55), 3)
+ | mat("skin", color=_skin, roughness=0.6)
+ | imprint([ellipse2d(2.6, 3.4, at=(7.5, 0)), ellipse2d(2.6, 3.4, at=(-7.5, 0))], at=(0, 0, 60), color=(0.16, 0.11, 0.10), tag="eyes")
+ | imprint([[(-4.5, 0.6), (0, -0.8), (4.5, 0.6)]], at=(0, 0, 47), width=0.9, color=(0.62, 0.25, 0.24), tag="mouth")
+
+# A guide runs from the crown over the scalp to a tip. `a` is its direction in degrees, 0 = front.
+def guide(a, out, low) = [(1.5*sin(rad(a)), 4 - 1.5*cos(rad(a)), 82), (12*sin(rad(a)), 2 - 13*cos(rad(a)), 78), (18*sin(rad(a)), -20*cos(rad(a)), 64), (out*sin(rad(a)), -(out + 1)*cos(rad(a)), low)]
+_hair = (0.24, 0.12, 0.10)
+hair_back = head | hair([guide(a, 20 + 4*abs(sin(rad(a))), 34) for a in [70, 110, 150, 180, 210, 250, 290]], count=26, clump=0.55, seed=4)
+ | mat("hair", color=_hair, roughness=0.45)
+hair_front = head | hair([guide(a, 20.5, 60) for a in [-75, -40, -10, 25, 60]], count=13, clump=0.75, vary=0.35, thickness=2.2, seed=9)
+ | mat("hair", color=_hair, roughness=0.45)
+# One lock on its own, that stands up.
+cowlick = head | hair([(1, 6, 80), (4, 5, 88), (10, 1, 92), (15, -5, 89)], width=5, seed=2) | mat("hair", color=_hair, roughness=0.45)
+
+# --- A sleeve with creases ----------------------------------------------------------------------
+_rig = skeleton([("shoulder", (0,0,0)), ("elbow", "shoulder", (0,0,-32)), ("hand", "elbow", (0,0,-62), (0,0,-74))])
+ | turn("elbow", (-95, 0, 0))
+_bend = [joint(_rig, "shoulder"), joint(_rig, "elbow"), joint(_rig, "hand")]
+_arm = cone(4.5, 6.5, 72, segs=40, z0=-66) | smooth_add(capsule(4.6, 11) | rot(12, 0, 0) | move(0, -0.5, -69), 3) | smooth(angle=70)
+_sleeve = cone(7.4, 9.5, 58, segs=56, z0=-52) | cut(cone(6.4, 8.5, 60, segs=56, z0=-53)) | smooth(angle=40)
+arm = _arm | mat("skin", color=_skin, roughness=0.6) | pose(_rig) | move(-50, 6, 78)
+sleeve = _sleeve | mat("shirt", color=(0.20, 0.42, 0.62), roughness=0.85) | pose(_rig) | creases(_bend, count=7, depth=1.5, seed=5) | move(-50, 6, 78)
+
+# --- A skirt and a cape over a body ---------------------------------------------------------------
+_leg = capsule(6.5, 58) | move(7, 0, 28)
+_body = sphere(13, segs=40, rings=24) | scale(1.15, 0.85, 1.1) | move(0, 0, 62)
+ | smooth_add(capsule(9.5, 34) | scale(1.2, 0.85, 1) | move(0, 0, 84), 6)
+ | smooth_add(_leg, 6) | smooth_add(_leg | mirror(x, union=false), 6)
+_skirt = [(12.6*sin(2*pi*i/16), -9.3*cos(2*pi*i/16), 73) for i in range(16)]
+ | drape(33, folds=13, flare=20, thickness=0.8, over=_body, seed=3, closed=true)
+_cape = [(12.8*sin(rad(a)), 0.5 - 9.6*cos(rad(a)), 96 - 2.5*cos(rad(a))) for a in range(70, 295, 15)]
+ | drape(76, folds=8, flare=8, thickness=0.9, over=[_body, _skirt], gap=0.5, seed=8)
+# Turned, to show the back.
+def stand(p) = p | rot(0, 0, 160) | move(66, 6, -1)
+body = stand(_body) | mat("body", color=(0.78, 0.76, 0.74), roughness=0.8)
+skirt = stand(_skirt) | mat("skirt", color=(0.62, 0.16, 0.20), roughness=0.9, double_sided=true)
+cape = stand(_cape) | mat("cape", color=(0.22, 0.30, 0.42), roughness=0.9, double_sided=true)
+
+holder = cyl(11, 10, segs=64, z0=-8) | mat("ground", color=(0.55, 0.56, 0.60), roughness=0.9)
+ground = box(190, 74, 3, z0=-11) | move(8, 0, 0) | bevel("vertical", 6, 4) | mat("ground", color=(0.55, 0.56, 0.60), roughness=0.9)
+studio(light="soft")

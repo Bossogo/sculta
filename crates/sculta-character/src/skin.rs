@@ -13,6 +13,7 @@
 //! Edges are split where the bend needs it. The surface stays closed because the split only depends
 //! on the edge, which both of its faces share.
 
+use crate::curve::smoothstep;
 use crate::relax::untangle;
 use crate::rig::Rig;
 use crate::rotation::Rotation;
@@ -31,7 +32,7 @@ const FINEST: f64 = 0.18;
 const FLATNESS: f64 = 1e-3;
 /// Neighboring faces that meet at more than 20 degrees are worth another look.
 const FOLD_COS: f64 = 0.94;
-const MAX_ROUNDS: usize = 8;
+const MAX_ROUNDS: usize = 16;
 const MAX_FACES: usize = 400_000;
 /// Beyond this angle the inside of a bend has no room left.
 pub const MAX_BEND_DEG: f64 = 150.0;
@@ -67,11 +68,6 @@ fn dist_to_segment(p: Vec3, (a, b): Segment) -> f64 {
 
 fn nearest(p: Vec3, segments: &[Segment]) -> f64 {
     segments.iter().map(|&s| dist_to_segment(p, s)).fold(f64::INFINITY, f64::min)
-}
-
-fn smoothstep(lo: f64, hi: f64, x: f64) -> f64 {
-    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 /// Rises from 0 to 1 at an even pace, eased in and out over `EASE` at the ends.
@@ -322,7 +318,11 @@ impl Body {
         // Where the skin stretches, long thin faces would turn over: both lengths count.
         let len = |(a, b): Edge, rest: &[Vec3], posed: &[Vec3]| (posed[a] - posed[b]).len_sq().max((rest[a] - rest[b]).len_sq());
         let mut middle: EdgeMap<usize> = EdgeMap::default();
-        for (e, _) in mesh.spread(wanted, rest, |e| len(e, rest, posed)) {
+        let mut split = mesh.along_strips(&wanted, rest);
+        if split.is_empty() {
+            split = mesh.spread(wanted, rest, |e| len(e, rest, posed));
+        }
+        for (e, _) in split {
             let mid = (rest[e.0] + rest[e.1]) * 0.5;
             let (to, near) = placed.get(&e).copied().unwrap_or_else(|| skin.place(mid));
             middle.insert(e, rest.len());
@@ -330,7 +330,8 @@ impl Body {
             posed.push(to);
             room.push(near);
         }
-        mesh.split(&middle, |e| len(e, rest, posed));
+        let changed = mesh.split(&middle, |e| len(e, rest, posed));
+        mesh.even_out(&changed, rest);
         if mesh.faces.len() > MAX_FACES {
             return Err(format!("the bends need more than {MAX_FACES} faces: pose a body with fewer faces, or its limbs one at a time"));
         }

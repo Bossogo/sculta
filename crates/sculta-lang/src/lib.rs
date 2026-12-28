@@ -231,7 +231,7 @@ Topics: patterns(multi-part hero props,visual refinement) deform(solidify,deform
 pub const SPEC_PIPE: &str = spec_pipe!("");
 /// The same with the opt-in character helpers.
 #[cfg(feature = "characters")]
-pub const SPEC_PIPE: &str = spec_pipe!("\nCharacters (topic characters): skeleton([(name,(x,y,z)),(name,parent,(x,y,z)),...]) rig|turn(name,(rx,ry,rz)) rig|reach(name,(x,y,z),bend=) part|pose(rig) part|attach(rig,name) joint(rig,name)");
+pub const SPEC_PIPE: &str = spec_pipe!("\nCharacters (topic characters): skeleton([(name,p),(name,parent,p),...]) rig|turn(name,(rx,ry,rz)) rig|reach(name,p,bend=) part|pose(rig) part|attach(rig,name) joint(rig,name) head|hair([[p,...],...]) part|creases([p,p,p]) [p,...]|drape(len)");
 
 /// Compact 1-line usage signature for progressive-topic ops, attached inline on errors to save an `inspect(topic=...)` turn.
 pub fn op_usage_hint(name: &str) -> Option<&'static str> {
@@ -292,6 +292,9 @@ fn character_usage(name: &str) -> Option<&'static str> {
         "joint" => "joint(rig, \"hand\", offset=(0,0,0))",
         "pose" => "part | pose(rig, bones=\"arm\" | [\"arm\", \"forearm\"])",
         "attach" => "part | attach(rig, \"hand\", origin=false)",
+        "hair" => "head | hair([[(x,y,z), ... root to tip], ...], count=12, clump=0.4, length=1, vary=0.2, seed=0, width=, thickness=, clumps=, closed=false, segs=18)",
+        "creases" => "sleeve | creases([above, bend, below], count=6, depth=, reach=, seed=0, faces=)",
+        "drape" => "[(x,y,z), ...] | drape(length, folds=8, depth=, flare=0, thickness=, over=part|[parts], gap=0, dir=(0,0,-1), seed=0, closed=false)",
         _ => return None,
     })
 }
@@ -389,7 +392,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Imports (`load`/`load_scene`): 32 MB file size, 200,000 faces, 4,096 instances, 16,384 node visits; MCP frame limit 16 MiB"
         ),
         #[cfg(feature = "characters")]
-        "characters" | "skeleton" | "pose" => Ok(
+        "characters" | "skeleton" | "pose" | "hair" | "cloth" => Ok(
             "Sculta-Pipe // Characters (builds with `--features characters`). Z up, front faces -Y. Static poses, no animation:\n\
              - `rig = skeleton([(\"hips\", (0,0,96)), (\"thigh_l\", \"hips\", (9,0,92)), (\"shin_l\", \"thigh_l\", (11,-1,50)), (\"foot_l\", \"shin_l\", (12,0,8), (12,-12,3))])` — named joints of the rest pose: the first as (name, point), the others as (name, parent, point[, tip]). Give end bones (hands, feet, head) a tip. Model the body around these points, limbs a little apart from the trunk\n\
              - `rig | turn(\"shin_l\", (rx,ry,rz))` turns a joint and all below it, in degrees about the rest pose's X, Y, Z like `rot`; also `turn(name, 45, axis=(1,0,0))`, `turn([(name, (rx,ry,rz)), ...])`, and `turn(\"hips\", (0,0,0), move=(x,y,z))` for the first bone. Turns add up; every op returns a new skeleton\n\
@@ -397,7 +400,10 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `body | pose(rig)` bends a watertight body along; colors, materials, UVs and tags stay. `pose(rig, bones=\"arm_l\")` for a limb that is a part of its own: that bone and all below\n\
              - `dagger | attach(rig, \"hand_r\")` moves a rigid part, modelled on the rest pose, with a bone; `origin=true` for a part modelled around (0,0,0), which goes to the joint\n\
              - `joint(rig, \"hand_r\", offset=(0,0,0))` — the posed point, for `move(...)` and paths\n\
-             - Bends up to about 120 degrees at elbows and knees, 90 at shoulders and hips, look clean. Beyond that, pose the limb alone and join it: `_trunk | pose(rig) | smooth_add(_arm | pose(rig, bones=\"arm_l\"), 4)`"
+             - Bends up to about 120 degrees at elbows and knees, 90 at shoulders and hips, look clean. Beyond that, pose the limb alone and join it: `_trunk | pose(rig) | smooth_add(_arm | pose(rig, bones=\"arm_l\"), 4)`\n\
+             - `head | hair([guide, ...], count=12, clump=0.4, length=1, vary=0.2, seed=0, width=, thickness=)` — tapered locks joined into one new part. 2 to 8 guides side by side, each points from root to tip; where a guide is near the scalp, locks lie on it. `clump` 0..1 draws tips together, `closed=true` fills from the last guide to the first. One guide makes one lock\n\
+             - `sleeve | creases([joint(rig,\"arm_l\"), joint(rig,\"fore_l\"), joint(rig,\"hand_l\")], count=6, depth=, reach=, seed=0, faces=)` — folds around a bent elbow or knee; use it after `pose`. Works on thin sleeves and on solid limbs\n\
+             - `[(x,y,z), ...] | drape(length, folds=8, depth=, flare=0, thickness=, over=[parts], gap=0, seed=0, closed=false)` — cloth that hangs from a line: a coat hem or cape, or a skirt with `closed=true`. `over` keeps it off the body"
         ),
         #[cfg(not(feature = "characters"))]
         "characters" => Err("the 'characters' topic needs a build with `--features characters`".into()),
@@ -440,7 +446,7 @@ mod tests {
     fn character_helpers_are_documented_where_agents_look() {
         assert!(SPEC_PIPE.contains("skeleton(["));
         let topic = spec_topic("characters").expect("topic");
-        for name in ["skeleton", "turn", "reach", "joint", "pose", "attach"] {
+        for name in ["skeleton", "turn", "reach", "joint", "pose", "attach", "hair", "creases", "drape"] {
             assert!(topic.contains(name) && op_usage_hint(name).is_some_and(|u| u.contains(name)), "{name}");
         }
         let err = eval_script(&mut Scene::new(), Dialect::Pipe, "p = box(1,1,1) | psoe(3)").expect_err("typo");
