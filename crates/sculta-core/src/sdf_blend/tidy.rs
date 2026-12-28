@@ -88,6 +88,7 @@ impl Seam {
                 break;
             }
         }
+        t.split_bridged();
         self.facets.retain(|f| !f.ring.is_empty());
     }
 }
@@ -272,6 +273,32 @@ impl Tidy<'_> {
         }
     }
 
+    /// Cuts four-sided faces in two where an edge between opposite corners is already there. An
+    /// export that splits faces into triangles could pick that diagonal and have the edge twice.
+    fn split_bridged(&mut self) {
+        for f in 0..self.seam.facets.len() {
+            let from = self.seam.facets[f].from;
+            let [a, b, c, d] = self.seam.facets[f].ring[..] else { continue };
+            let parts = match (self.connected(a, c), self.connected(b, d)) {
+                (true, false) => [[b, c, d], [d, a, b]],
+                (false, true) => [[a, b, c], [c, d, a]],
+                _ => continue,
+            };
+            let more = self.seam.facets.len() as u32;
+            for &w in &[a, b, c, d] {
+                self.star[w as usize].retain(|x| *x != f as u32);
+            }
+            for (id, ring) in [f as u32, more].into_iter().zip(parts) {
+                ring.iter().for_each(|&w| self.star[w as usize].push(id));
+                let facet = Facet { ring: SmallVec::from_slice(&ring), from };
+                match self.seam.facets.get_mut(id as usize) {
+                    Some(old) => *old = facet,
+                    None => self.seam.facets.push(facet),
+                }
+            }
+        }
+    }
+
     /// The face on the other side of the edge from `a` to `b` of a face.
     fn across(&self, a: u32, b: u32) -> Option<u32> {
         self.star[a as usize].iter().copied().find(|&g| self.next_to(g, a)[0] == b)
@@ -369,5 +396,19 @@ mod tests {
         assert_eq!(s.facets.len(), 2);
         assert!(s.facets.iter().all(|f| f.ring.contains(&2) && f.ring.contains(&3) && f.from == Some((1, 7))));
         assert!(s.facets.iter().all(|f| normal(&s.verts, &f.ring).z > 0.9));
+    }
+
+    #[test]
+    fn a_quad_with_an_edge_between_its_opposite_corners_is_split_the_other_way() {
+        // A pyramid whose first corner sits in the edge from 1 to 3 of a quad.
+        let verts = vec![Vec3::new(0.0, 0.1, 0.0), Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)];
+        let ring = |r: &[u32]| Facet { ring: SmallVec::from_slice(r), from: None };
+        let facets = vec![ring(&[0, 1, 2, 3]), ring(&[1, 0, 3]), ring(&[1, 3, 4]), ring(&[2, 1, 4]), ring(&[3, 2, 4])];
+        let mut s = Seam { verts, rank: vec![Rank::Input; 5], facets, outside: FastSet::default(), h: 0.1 };
+        s.tidy();
+        assert_eq!(s.facets.len(), 6);
+        assert!(s.facets.iter().all(|f| f.ring.len() == 3));
+        assert_eq!(s.facets.iter().filter(|f| f.ring.contains(&0) && f.ring.contains(&2)).count(), 2);
+        assert_eq!(s.facets.iter().filter(|f| f.ring.contains(&1) && f.ring.contains(&3)).count(), 2);
     }
 }
