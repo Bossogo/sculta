@@ -304,9 +304,9 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
     let mut flat: Vec<P2> = verts.iter().map(|&p| view.flat(p)).collect();
     let mut work = Refiner::new(mesh.faces.clone(), mesh.compute_corner_normals().into_iter().map(SmallVec::from_vec).collect());
     // How far in front of a point something has to be to hide it.
-    let gap = view.toward * (1e-4 * mesh.aabb().size().len());
+    let gap = 1e-4 * mesh.aabb().size().len();
     let surface = SurfaceQuery::build(mesh)?;
-    let sees = |p: Vec3| surface.raycast(p + gap, view.toward).is_none();
+    let sees = |p: Vec3, gap: f64| surface.raycast(p + view.toward * gap, view.toward).is_none();
 
     // The faces that can take part of the drawing, and all pieces of them later on.
     let on_paper = |f: &Face, flat: &[P2]| {
@@ -324,7 +324,7 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
                 return false;
             }
             let c = mesh.face_centroid(fi);
-            sees(c) || f.verts.iter().any(|&v| sees(c + (mesh.verts[v] - c) * 0.9))
+            sees(c, gap) || f.verts.iter().any(|&v| sees(c + (mesh.verts[v] - c) * 0.9, gap))
         })
         .collect();
     if !open.contains(&true) {
@@ -336,6 +336,8 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
     for fi in (0..mesh.faces.len()).filter(|&fi| open[fi]) {
         work.triangulate(fi, &verts);
     }
+    // How far new corners are from the flat faces they replace. In a hollow, those are in front.
+    let mut moved = vec![0.0; verts.len()];
     let mut left: Vec<usize> = (0..work.faces.len()).collect();
     for _ in 0..MAX_ROUNDS {
         let mut wanted: Vec<Edge> = Vec::new();
@@ -357,6 +359,7 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
         for (e, bulge) in work.spread(wanted, &verts, |e| len(e, &verts)) {
             middle.insert(e, verts.len());
             verts.push((verts[e.0] + verts[e.1]) * 0.5 + bulge);
+            moved.push(f64::max(moved[e.0], moved[e.1]) + bulge.len());
             flat.push(view.flat(verts[verts.len() - 1]));
         }
         left = work.split(&middle, |e| len(e, &verts));
@@ -392,6 +395,7 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
             let t = shape.0.iter().find_map(|s| crossing(flat[a], flat[b], s)).unwrap_or(0.5).clamp(1e-3, 1.0 - 1e-3);
             crossed.insert((a, b), (t as f32, verts.len()));
             verts.push(verts[a] + (verts[b] - verts[a]) * t);
+            moved.push(f64::max(moved[a], moved[b]));
         }
     }
     work.divide(&crossed, &verts);
@@ -411,7 +415,11 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
         // The middle of a face with a corner off the outline is on the same side as that corner.
         let c = out.face_centroid(fi);
         let inside = out.faces[fi].verts.iter().filter_map(|v| side.get(v)).find(|&&s| s != 0).map_or_else(|| shape.holds(view.flat(c)), |&s| s > 0);
-        if !inside || !on_paper(&out.faces[fi], &flat) || !sees(c + gap) {
+        if !inside || !on_paper(&out.faces[fi], &flat) {
+            continue;
+        }
+        let off = out.faces[fi].verts.iter().map(|&v| moved[v]).fold(0.0, f64::max);
+        if !sees(c, 2.0 * gap + 1.5 * off / out.face_normal(fi).dot(view.toward).max(GRAZING)) {
             continue;
         }
         any = true;

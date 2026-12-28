@@ -63,6 +63,16 @@ fn a_tagged_area_limits_the_next_drawing_and_takes_materials() {
 }
 
 #[test]
+fn colors_all_of_a_shape_in_a_hollow() {
+    // The new corners of a smooth waist lie behind its old flat faces, which must not hide them.
+    for z in [-1, 0, 1, 2] {
+        let a = part(&format!(r#"a = revolve([(0,-10), (9,-10), (6.2,-4), (5,0), (6.2,4), (9,10), (0,10)], segs=24) | smooth(60) | imprint(circle2d(1.5, at=(0.4, {z}), segs=48), color=(1, 1, 0), tag="p")"#));
+        let area = seen(&a, "p").0;
+        assert!((area - 7.05).abs() < 0.05, "{area} at {z}");
+    }
+}
+
+#[test]
 fn strokes_and_text() {
     let line = |w: &str| seen(&part(&format!(r#"a = box(20, 20, 20) | imprint([(-4, 0), (0, 0), (4, 0)], width={w}, tag="p")"#)), "p").0;
     assert!((line("1") - (8.0 + std::f64::consts::PI / 4.0)).abs() < 0.03);
