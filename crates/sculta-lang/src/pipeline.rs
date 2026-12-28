@@ -1669,7 +1669,9 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
-        "imprint" => &["curves", "curve", "profile", "text", "faces", "tag", "closed"],
+        "imprint" => &[
+            "curves", "curve", "profile", "text", "faces", "tag", "closed", "dir", "at", "width", "color",
+        ],
         "grid_on" => &["faces", "face", "sel", "tag", "du", "u", "dv", "v", "w", "width", "d", "depth", "t", "thickness", "origin", "at", "offset"],
         "group" => &["path", "name", "pivot"],
         "intent" => &["kind", "tag", "intent"],
@@ -8762,10 +8764,18 @@ impl<'a> Parser<'a> {
                             "{ctx}: missing curve points [(x,y[,z]), ...] or text(...) mesh to imprint"
                         )
                     })?;
+                let widths = match kw.get("width") {
+                    Some(Val::List(w)) => w.iter().map(|v| v.as_num(&ctx)).collect::<Result<_, _>>()?,
+                    Some(&Val::Num3(w)) => w.to_vec(),
+                    Some(v) => vec![v.as_num(&ctx)?],
+                    None => Vec::new(),
+                };
                 let explicit_closed = kw
                     .get("closed")
                     .map(|v| v.as_bool(&ctx))
-                    .transpose()?;
+                    .transpose()?
+                    // A brush stroke is only closed where its curve ends in its first point.
+                    .or((!widths.is_empty()).then_some(false));
                 let curves = parse_imprint_curves(src_val, explicit_closed, &ctx)?;
                 let selector = if let Some(fv) = kw.get("faces").or(pos.get(1)) {
                     let sel_s = fv.as_str(&ctx)?;
@@ -8778,6 +8788,18 @@ impl<'a> Parser<'a> {
                     .map(|v| v.as_str(&ctx))
                     .transpose()?
                     .unwrap_or("imprint");
+                if ["dir", "at", "width", "color"].iter().any(|k| kw.contains_key(k)) {
+                    if widths.iter().any(|w| !(w.is_finite() && *w >= 0.0)) || widths.iter().all(|&w| w == 0.0) != widths.is_empty() {
+                        return Err(format!("{ctx}: width must be a positive number or a list like [0, 2, 0]"));
+                    }
+                    let toward = kw.get("dir").map_or(Ok(-Vec3::Y), |v| parse_dir_vec(v, &ctx))?;
+                    let view = sculta_core::draw::View::new(toward).ok_or_else(|| format!("{ctx}: dir must not be zero"))?;
+                    let at = kw.get("at").map_or(Ok(Vec3::ZERO), |v| v.as_vec3(&ctx))?;
+                    let color = kw.get("color").map(|v| v.as_rgba(&ctx)).transpose()?;
+                    let ink = sculta_core::draw::Ink { on: selector.as_ref(), color, tags: &["imprint", tag] };
+                    let outlines = sculta_core::draw::outlines(&curves, &widths, &view, at);
+                    return sculta_core::draw::draw(&mesh, &outlines, &view, &ink).map_err(|e| format!("{ctx}: {e}"));
+                }
                 sculta_core::ops::imprint_curves_on_faces(
                     &mesh,
                     &curves,

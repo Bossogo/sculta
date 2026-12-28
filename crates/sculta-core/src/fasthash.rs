@@ -19,7 +19,7 @@ pub(crate) fn set_with_capacity<K>(n: usize) -> FastSet<K> {
 }
 
 #[derive(Default, Clone, Copy)]
-pub(crate) struct IntHasher(u64);
+pub struct IntHasher(u64);
 
 impl Hasher for IntHasher {
     #[inline]

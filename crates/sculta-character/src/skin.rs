@@ -18,6 +18,7 @@ use crate::rig::Rig;
 use crate::rotation::Rotation;
 use sculta_core::math::Vec3;
 use sculta_core::mesh::{edge_key, Face, PolyMesh};
+use sculta_core::refine::{edges_of, Edge, EdgeMap, Refiner};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -244,7 +245,7 @@ pub fn pose(mesh: &PolyMesh, rig: &Rig, bones: Option<&[usize]>) -> Result<(Poly
             break;
         }
     }
-    let Body { faces, posed, room, .. } = body;
+    let Body { mesh: Refiner { faces, .. }, posed, room, .. } = body;
     let mut out = mesh.clone();
     out.verts = posed;
     out.surfaces = Vec::new();
@@ -260,184 +261,96 @@ pub fn pose(mesh: &PolyMesh, rig: &Rig, bones: Option<&[usize]>) -> Result<(Poly
 
 /// The body while it is bent: every vertex in the rest pose and in place.
 struct Body {
-    faces: Vec<Face>,
+    mesh: Refiner,
     rest: Vec<Vec3>,
     posed: Vec<Vec3>,
     /// Distance from each vertex to the nearest bend.
     room: Vec<f64>,
     /// Edges that are known to need no split.
-    done: HashSet<(usize, usize)>,
-    /// The edges of the rest pose.
-    edges: HashSet<(usize, usize)>,
+    done: HashSet<Edge>,
 }
 
 impl Body {
     fn new(mesh: &PolyMesh, skin: &Skin) -> Self {
         let rest = mesh.verts.clone();
-        let (posed, room): (Vec<_>, Vec<_>) = rest.iter().map(|&p| skin.place(p)).unzip();
-        let edges = mesh.faces.iter().flat_map(|f| (0..f.verts.len()).map(|i| edge_key(f.verts[i], f.verts[(i + 1) % f.verts.len()]))).collect();
-        let mut faces = Vec::with_capacity(mesh.faces.len());
-        for f in &mesh.faces {
+        let (posed, room): (Vec<Vec3>, Vec<f64>) = rest.iter().map(|&p| skin.place(p)).unzip();
+        let faces = mesh.faces.iter().map(|f| Face { surface: None, ..f.clone() }).collect();
+        let mut body = Self { mesh: Refiner::new(faces, Vec::new()), rest, posed, room, done: HashSet::new() };
+        for (fi, f) in mesh.faces.iter().enumerate() {
             let n = f.verts.len();
             // A face that only moves stays whole; the others may no longer be flat.
             let same = |i: usize, k: usize| {
                 let (a, b) = (f.verts[i], f.verts[k % n]);
-                let len = (rest[a] - rest[b]).len();
-                ((posed[a] - posed[b]).len() - len).abs() <= 1e-9 * (1.0 + len)
+                let len = (body.rest[a] - body.rest[b]).len();
+                ((body.posed[a] - body.posed[b]).len() - len).abs() <= 1e-9 * (1.0 + len)
             };
-            if n == 3 || (0..n).all(|i| same(i, i + 1) && same(0, i) && same(1, i)) {
-                faces.push(Face { surface: None, ..f.clone() });
-                continue;
+            if n > 3 && !(0..n).all(|i| same(i, i + 1) && same(0, i) && same(1, i)) {
+                body.mesh.triangulate(fi, &body.rest);
             }
-            faces.extend(triangles(f, &rest, &edges));
         }
-        Self { faces, rest, posed, room, done: HashSet::new(), edges }
+        body
     }
 
     /// Splits every edge that is too long for its bend, once. Returns whether there were any.
     fn split(&mut self, skin: &Skin) -> Result<bool, String> {
-        let mut middle: HashMap<(usize, usize), usize> = HashMap::new();
-        for f in &self.faces {
-            let n = f.verts.len();
-            for i in 0..n {
-                let key = edge_key(f.verts[i], f.verts[(i + 1) % n]);
-                if middle.contains_key(&key) || self.done.contains(&key) {
+        let mut wanted: Vec<Edge> = Vec::new();
+        let mut placed: HashMap<Edge, (Vec3, f64)> = HashMap::new();
+        for (a, b) in self.mesh.faces.iter().flat_map(edges_of) {
+            let key = (a, b);
+            if placed.contains_key(&key) || self.done.contains(&key) {
+                continue;
+            }
+            let len = (self.rest[a] - self.rest[b]).len();
+            let room = self.room[a].min(self.room[b]);
+            let moved = (self.posed[a] - self.posed[b]).len();
+            // Both ends moving as one means that all in between does, unless the edge spans a bend.
+            let stiff = (moved - len).abs() <= 1e-6 * len;
+            if len.max(moved) > FINEST * room && !(stiff && len < 0.3 * room) {
+                let (to, room) = skin.place((self.rest[a] + self.rest[b]) * 0.5);
+                if !stiff || (to - (self.posed[a] + self.posed[b]) * 0.5).len() > FLATNESS * len {
+                    placed.insert(key, (to, room));
+                    wanted.push(key);
                     continue;
                 }
-                let (a, b) = key;
-                let len = (self.rest[a] - self.rest[b]).len();
-                let room = self.room[a].min(self.room[b]);
-                let moved = (self.posed[a] - self.posed[b]).len();
-                // Both ends moving as one means that all in between does, unless the edge spans a bend.
-                let stiff = (moved - len).abs() <= 1e-6 * len;
-                if len.max(moved) > FINEST * room && !(stiff && len < 0.3 * room) {
-                    let mid = (self.rest[a] + self.rest[b]) * 0.5;
-                    let (to, room) = skin.place(mid);
-                    if !stiff || (to - (self.posed[a] + self.posed[b]) * 0.5).len() > FLATNESS * len {
-                        middle.insert(key, self.rest.len());
-                        self.rest.push(mid);
-                        self.posed.push(to);
-                        self.room.push(room);
-                        continue;
-                    }
-                }
-                self.done.insert(key);
             }
+            self.done.insert(key);
         }
-        if middle.is_empty() {
+        if wanted.is_empty() {
             return Ok(false);
         }
-        // Splitting the longest edge of a face with any split keeps it from turning into needles. The
-        // face behind that edge may then need a split of its own.
-        while self.cut_to_triangles(&middle) {
-            let mut behind: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-            for (fi, f) in self.faces.iter().enumerate().filter(|(_, f)| f.verts.len() == 3) {
-                for i in 0..3 {
-                    behind.entry(edge_key(f.verts[i], f.verts[(i + 1) % 3])).or_default().push(fi);
-                }
-            }
-            let mut open: Vec<usize> = middle.keys().filter_map(|e| behind.get(e)).flatten().copied().collect();
-            open.sort_unstable();
-            while let Some(fi) = open.pop() {
-                let key = self.longest(&self.faces[fi]);
-                if middle.contains_key(&key) {
-                    continue;
-                }
-                let mid = (self.rest[key.0] + self.rest[key.1]) * 0.5;
-                let (to, room) = skin.place(mid);
-                middle.insert(key, self.rest.len());
-                self.rest.push(mid);
-                self.posed.push(to);
-                self.room.push(room);
-                open.extend(behind.get(&key).into_iter().flatten().filter(|&&g| g != fi));
-            }
+        let Self { mesh, rest, posed, room, .. } = self;
+        // Where the skin stretches, long thin faces would turn over: both lengths count.
+        let len = |(a, b): Edge, rest: &[Vec3], posed: &[Vec3]| (posed[a] - posed[b]).len_sq().max((rest[a] - rest[b]).len_sq());
+        let mut middle: EdgeMap<usize> = EdgeMap::default();
+        for (e, _) in mesh.spread(wanted, rest, |e| len(e, rest, posed)) {
+            let mid = (rest[e.0] + rest[e.1]) * 0.5;
+            let (to, near) = placed.get(&e).copied().unwrap_or_else(|| skin.place(mid));
+            middle.insert(e, rest.len());
+            rest.push(mid);
+            posed.push(to);
+            room.push(near);
         }
-        let mut out = Vec::with_capacity(self.faces.len() + 3 * middle.len());
-        for f in std::mem::take(&mut self.faces) {
-            if f.verts.len() == 3 {
-                self.cut(f, &middle, &mut out);
-            } else {
-                out.push(f);
-            }
-        }
-        self.faces = out;
-        if self.faces.len() > MAX_FACES {
+        mesh.split(&middle, |e| len(e, rest, posed));
+        if mesh.faces.len() > MAX_FACES {
             return Err(format!("the bends need more than {MAX_FACES} faces: pose a body with fewer faces, or its limbs one at a time"));
         }
         Ok(true)
     }
 
-    /// The longest edge of a triangle, the same one for both of its faces when two are as long.
-    fn longest(&self, f: &Face) -> (usize, usize) {
-        let edge = |i: usize| edge_key(f.verts[i], f.verts[(i + 1) % 3]);
-        let len = |(a, b): (usize, usize)| (self.posed[a] - self.posed[b]).len_sq().max((self.rest[a] - self.rest[b]).len_sq());
-        (0..3).map(edge).max_by(|&a, &b| len(a).total_cmp(&len(b)).then(a.cmp(&b))).unwrap_or_default()
-    }
-
-    /// Turns larger faces with an edge that is about to be split into triangles. Returns whether any
-    /// triangle has such an edge without its longest edge being one, or there were larger faces.
-    fn cut_to_triangles(&mut self, middle: &HashMap<(usize, usize), usize>) -> bool {
-        let split = |f: &Face| (0..f.verts.len()).any(|i| middle.contains_key(&edge_key(f.verts[i], f.verts[(i + 1) % f.verts.len()])));
-        let mut more = Vec::new();
-        for f in &mut self.faces {
-            if f.verts.len() == 3 || !split(f) {
-                continue;
-            }
-            let mut parts = triangles(f, &self.rest, &self.edges).into_iter();
-            if let Some(first) = parts.next() {
-                more.extend(parts);
-                *f = first;
-            }
-        }
-        let larger = !more.is_empty();
-        self.faces.extend(more);
-        larger || self.faces.iter().any(|f| f.verts.len() == 3 && split(f) && !middle.contains_key(&self.longest(f)))
-    }
-
-    /// Splits a triangle at the middles of its edges: from the longest edge to the corner across,
-    /// then each half again where another edge is split. The longest edge is split if any is.
-    fn cut(&self, f: Face, middle: &HashMap<(usize, usize), usize>, out: &mut Vec<Face>) {
-        let edge = |i: usize| edge_key(f.verts[i % 3], f.verts[(i + 1) % 3]);
-        let longest = self.longest(&f);
-        let Some(&m) = middle.get(&longest) else {
-            out.push(f);
-            return;
-        };
-        let a = (0..3).find(|&i| edge(i) == longest).unwrap_or(0);
-        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
-        // Corner `(i, k)` is halfway between the corners `i` and `k` of the face.
-        let v = &f.verts;
-        for (from, to) in [(b, c), (c, a)] {
-            // The half with the edge `from -> to` and the new corner.
-            match middle.get(&edge_key(v[from], v[to])) {
-                Some(&h) => {
-                    out.push(pick(&f, &[(a, b), (from, from), (from, to)], &[m, v[from], h]));
-                    out.push(pick(&f, &[(a, b), (from, to), (to, to)], &[m, h, v[to]]));
-                }
-                None => out.push(pick(&f, &[(a, b), (from, from), (to, to)], &[m, v[from], v[to]])),
-            }
-        }
-    }
-}
-
-impl Body {
     /// Swaps the diagonal of two neighboring triangles where that makes a fold between them flatter.
     /// Splitting in the rest pose leaves some of those where the skin stretches. Returns whether
     /// there were any.
     fn flatten(&mut self) -> bool {
         let mut sides: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        for (fi, f) in self.faces.iter().enumerate() {
-            let n = f.verts.len();
-            for i in 0..n {
-                sides.entry(edge_key(f.verts[i], f.verts[(i + 1) % n])).or_default().push(fi);
-            }
+        for (fi, f) in self.mesh.faces.iter().enumerate() {
+            edges_of(f).for_each(|e| sides.entry(e).or_default().push(fi));
         }
         let normal = |[a, b, c]: [usize; 3]| (self.posed[b] - self.posed[a]).cross(self.posed[c] - self.posed[a]);
         let fold = |m: Vec3, n: Vec3| m.dot(n) / (m.len() * n.len()).max(1e-300);
         let mut folds: Vec<(f64, (usize, usize))> = Vec::new();
         for (&edge, on) in &sides {
             let [f, g] = on.as_slice() else { continue };
-            let (Some(f), Some(g)) = (corners(&self.faces[*f]), corners(&self.faces[*g])) else { continue };
+            let (Some(f), Some(g)) = (corners(&self.mesh.faces[*f]), corners(&self.mesh.faces[*g])) else { continue };
             let flat = fold(normal(f), normal(g));
             if flat < FOLD_COS {
                 folds.push((flat, edge));
@@ -460,8 +373,8 @@ impl Body {
             }
             // `f` runs a -> b along the edge with `c` across, `g` runs b -> a with `d` across.
             let across = |f: &Face| (0..3).find(|&i| f.verts[i] != u && f.verts[i] != v);
-            let (Some(c), Some(d)) = (across(&self.faces[f]), across(&self.faces[g])) else { continue };
-            let (one, two) = (&self.faces[f], &self.faces[g]);
+            let (Some(c), Some(d)) = (across(&self.mesh.faces[f]), across(&self.mesh.faces[g])) else { continue };
+            let (one, two) = (&self.mesh.faces[f], &self.mesh.faces[g]);
             let (a, b) = ((c + 1) % 3, (c + 2) % 3);
             let same = one.mat_id == two.mat_id
                 && one.tags == two.tags
@@ -492,8 +405,8 @@ impl Body {
         }
         let any = !swaps.is_empty();
         for (f, g, [left, right]) in swaps {
-            self.faces[f] = left;
-            self.faces[g] = right;
+            self.mesh.faces[f] = left;
+            self.mesh.faces[g] = right;
         }
         any
     }
@@ -501,42 +414,6 @@ impl Body {
 
 fn corners(f: &Face) -> Option<[usize; 3]> {
     <[usize; 3]>::try_from(f.verts.as_slice()).ok()
-}
-
-/// Cuts a face into triangles. A quad is cut along the diagonal that is no edge yet.
-fn triangles(f: &Face, rest: &[Vec3], edges: &HashSet<(usize, usize)>) -> Vec<Face> {
-    let mut flat = PolyMesh::new();
-    let ring: SmallVec<[usize; 4]> = f.verts.iter().map(|&v| flat.add_vert(rest[v])).collect();
-    flat.faces.push(Face::new(ring, 0, 0));
-    let mut cuts = flat.triangulate_face_corners(0);
-    if f.verts.len() == 4 {
-        let there = |i: usize, k: usize| edges.contains(&edge_key(f.verts[i], f.verts[k]));
-        match (there(0, 2), there(1, 3)) {
-            (true, false) => cuts = SmallVec::from_slice(&[[1, 2, 3], [3, 0, 1]]),
-            (false, true) => cuts = SmallVec::from_slice(&[[0, 1, 2], [2, 3, 0]]),
-            _ => {}
-        }
-    }
-    cuts.into_iter().map(|t| pick(f, &t.map(|c| (c, c)), &t.map(|c| f.verts[c]))).collect()
-}
-
-/// A piece of a face with its look. Corner `(i, k)` takes the mean of the corners `i` and `k`.
-fn pick(f: &Face, corners: &[(usize, usize)], verts: &[usize]) -> Face {
-    fn mix<const N: usize>(from: &[[f32; N]], corners: &[(usize, usize)], n: usize) -> Vec<[f32; N]> {
-        if from.len() != n {
-            return Vec::new();
-        }
-        corners.iter().map(|&(i, k)| std::array::from_fn(|c| 0.5 * (from[i][c] + from[k][c]))).collect()
-    }
-    let n = f.verts.len();
-    Face {
-        verts: SmallVec::from_slice(verts),
-        uvs: mix(&f.uvs, corners, n),
-        colors: mix(&f.colors, corners, n),
-        tags: f.tags.clone(),
-        surface: None,
-        ..*f
-    }
 }
 
 /// Moves a rigid part, modelled around the rest pose, along with a bone. With `from_origin` the part

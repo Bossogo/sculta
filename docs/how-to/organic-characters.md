@@ -10,6 +10,7 @@ sculta eval --scene --view iso --size 1200 --aa --render out.png examples/charac
 | | In the default build |
 | --- | --- |
 | [Smooth blends](#smooth-blends) | Yes |
+| [Drawing on surfaces](#drawing-on-surfaces) | Yes |
 | [Skeletons](#skeletons) | No. Build with `--features characters` |
 
 ## Smooth blends
@@ -58,6 +59,39 @@ hand = hand | smooth_add(_finger, 1.2, voxel_size=0.3)
 | One core | 3930 ms | 1345 ms (2.9x) |
 
 v0.5.1 also ignored voxel sizes below 1/96 of the part, so it did that work with cells up to 6 times larger than asked for.
+
+## Drawing on surfaces
+
+`imprint` with a color draws a 2D shape onto a curved surface, as a slide projector would. Eyes, brows, a mouth line or a badge need no parts of their own that are cut from the face and moved outward.
+
+```text
+head = head
+ | imprint(eye, color=(0.96, 0.95, 0.93), tag="eye")
+ | imprint(circle2d(3, at=(7, 2)), faces="eye", tag="iris", color=(0.2, 0.6, 0.55))
+ | imprint(bezier([(3, 7), (6, 10), (10, 10), (13, 7)]), width=[1.3, 1.8, 1.2, 0], color=(0.2, 0.1, 0.1))
+```
+
+| Argument | |
+| --- | --- |
+| shape (first) | A 2D profile such as `circle2d(...)` or a list of points, a region with holes, a list of shapes, or `text(...)`. Where shapes of one list overlap, they cut a hole. A curve of `(x, y, z)` points is drawn where it is seen |
+| `dir="front"` | The side it is seen from: `front`, `back`, `left`, `right`, `top`, `bottom`, or the vector toward the viewer |
+| `at=(0, 0, 0)` | Where the zero point of the shape goes. From the front, the first coordinate is X and the second is Z. On every side the shape reads as the viewer sees it. From the top and bottom, X points right |
+| `color=(r, g, b[, a])` | The new color. Everything else about the material stays |
+| `width=` | Draws along the curve with a brush. A list such as `[0, 2, 0]` spreads several widths over the length, and 0 at an end gives a point |
+| `faces=` | Draws on these faces only |
+| `tag=` | Names the drawn area, so that later steps can use it |
+
+- The outline becomes a line of edges in the mesh. It stays crisp at any distance and on coarse parts, and it needs no texture or UVs. Only faces along the outline are split, about 1,000 to 5,000 new ones for each shape.
+- Only what is visible from that side is drawn on. The back of the head stays clean, and so does whatever a nose hides.
+- The part stays watertight, and flat faces keep their exact shape. On a coarse part with smooth shading, new corners follow the round shape that the shading shows.
+- Draw the iris with `faces="eye"` after an eye with `tag="eye"`, and it ends at the lids.
+- `| mat("glow", emissive=(0.2, 0.9, 0.9), faces="iris")` gives a drawn area any other material.
+- Finish blending first, then draw. `smooth_add` afterwards keeps the drawing, but not its crisp border inside the blend. `pose` keeps all of it.
+- Without `dir`, `at`, `width` and `color`, `imprint(shape, faces=top)` works as before: it splits flat faces exactly and leaves their color alone.
+
+[`04_drawn_face.sculta`](../../examples/characters/04_drawn_face.sculta) draws a whole face in 12 steps.
+
+![A face drawn onto a plain head](../../examples/characters/04_drawn_face.png)
 
 ## Skeletons
 

@@ -246,6 +246,7 @@ pub fn op_usage_hint(name: &str) -> Option<&'static str> {
         "tangents" => Some("tangents(mode=\"mikk\"|\"radial\", origin=(x,y,z), axis=z)"),
         "decal_anchor" | "anchor" => Some("decal_anchor(name, size=(w,h[,d]), at=(x,y,z), normal=(0,0,1), up=(0,1,0), mode=)"),
         "vcolor" | "bake_color" => Some("vcolor(color=(r,g,b), low=, high=, ramp=[(pos,(r,g,b)),...], axis=z, sun=(x,y,z), shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)"),
+        "imprint" => Some("imprint(shape2d, dir=front, at=(0,0,0), color=(r,g,b), width=, tag=, faces=, closed=) draws on what is seen from dir | imprint(shape, faces=, tag=) on flat faces"),
         "decimate" | "lod" => Some("decimate(ratio=0.5, faces=)"),
         "remesh" => Some("remesh(voxel_size=0.0)"),
         "repair" => Some("repair(weld_tol=0.0, fill_holes=true, fix_winding=true)"),
@@ -332,6 +333,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2 (auto-emits MikkTSpace glTF `TANGENT`)\n\
              - `tangents(mode=\"mikk\"|\"radial\", origin=, axis=)` — emit glTF `TANGENT` (`VEC4`); `\"radial\"` infers revolution axis for spun-metal anisotropy\n\
              - `vcolor(color=, low=, high=, ramp=[(pos, color), ...], axis=z, sun=, shadow=, ambient=0.35, steps=0, ao=0, faces=, multiply=false)` — bake per-corner vertex colors (model-unit height ramps, gradients, directional/toon ramps, base/underside AO) exported as glTF 2.0 `COLOR_0`\n\
+             - `imprint(shape, dir=front, at=(0,0,0), color=(r,g,b), width=, tag=, faces=)` — draw a 2D shape onto a curved surface as seen from `dir` (`front`: x right, z up), with an exactly crisp edge at any mesh density. `shape`: 2D profile/region, list of loops, `text(...)`, 3D curve; `width=1` or `width=[0,2,0]` strokes a curve; `faces=\"eye\"` keeps it inside an earlier `tag=\"eye\"`; `| mat(..., faces=\"iris\")` gives a drawn area any material\n\
              - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0"
         ),
         "remesh" => Ok(
