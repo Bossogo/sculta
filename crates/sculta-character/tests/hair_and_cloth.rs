@@ -150,6 +150,19 @@ fn creases_stay_near_the_bend_and_off_other_faces() {
 }
 
 #[test]
+fn creases_leave_a_body_beside_the_elbow_alone() {
+    // An arm bent like a hook, with its elbow close to the trunk it grows from.
+    let body = "body = sweep(circle2d(8, segs=32), [(0,0,-30), (0,0,30)]) | smooth_add(sweep(circle2d(4, segs=32), bezier([(0,0,20), (18,0,20), (19,0,14), (18,0,0)], segs=16)) | smooth_add(sweep(circle2d(4, segs=32), [(18,0,0), (18,-22,0)], cap=\"round\"), 1), 2)\n";
+    let plain = run(&format!("{body}p = body"));
+    let m = run(&format!("{body}p = body | creases([(18,0,16), (18,0,0), (18,-22,0)], depth=0.8, reach=16)"));
+    assert_sound(&m, "body");
+    let flat = SurfaceQuery::build(&plain).expect("surface");
+    let deepest = |on: fn(&Vec3) -> bool| m.verts.iter().filter(|v| on(v)).map(|&v| (v - flat.closest_point(v).0).len()).fold(0.0, f64::max);
+    let (trunk, arm) = (deepest(|v| v.x < 9.0 && v.z < 8.0), deepest(|v| v.x > 13.0));
+    assert!(arm > 0.35 && trunk < 0.03, "{arm} {trunk}");
+}
+
+#[test]
 fn a_finely_sided_sleeve_does_not_break_into_needles() {
     let m = run(&format!("{SLEEVE}p = plain"));
     assert!(m.faces.len() < 16_000, "posed: {} faces", m.faces.len());

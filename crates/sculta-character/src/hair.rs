@@ -154,20 +154,27 @@ impl Lock {
     }
 }
 
-/// Joins closed parts two by two, so that the large ones come last.
-fn join(mut parts: Vec<PolyMesh>) -> Result<PolyMesh, String> {
+/// Joins closed parts two by two, so that the large ones come last. `None` when that opens a gap or
+/// shifts a part by more than `most`.
+fn join(mut parts: Vec<PolyMesh>, most: f64) -> Result<Option<PolyMesh>, String> {
+    let close = |s: &ToolNudge| !s.kind.perturbs_result() || s.displacement.is_some_and(|d| d <= most);
     while parts.len() > 1 {
         let mut half = Vec::with_capacity(parts.len().div_ceil(2));
         let mut rest = parts.into_iter();
         while let Some(a) = rest.next() {
-            half.push(match rest.next() {
-                Some(b) => boolean_op(&a, &b, BoolOp::Union, None, 0)?,
-                None => a,
-            });
+            let Some(b) = rest.next() else {
+                half.push(a);
+                break;
+            };
+            let (both, shifts) = with_tool_nudge_report(|| boolean_op(&a, &b, BoolOp::Union, None, 0))?;
+            if !shifts.iter().all(close) || !MeshInvariants::compute(&both).watertight {
+                return Ok(None);
+            }
+            half.push(both);
         }
         parts = half;
     }
-    parts.pop().ok_or_else(|| "no locks".into())
+    Ok(parts.pop())
 }
 
 /// Grows locks over `scalp` along the guides, which are given from root to tip and side by side.
@@ -266,10 +273,8 @@ pub fn hair(scalp: &PolyMesh, guides: &[Vec<Vec3>], h: &Hair) -> Result<PolyMesh
     // To join locks that graze each other, one of them may be shifted a little. Locks are placed at
     // random anyway, so a shift much smaller than that is as good a result as any. A larger one, or
     // a gap, goes away when the locks are joined in another order.
-    for _ in 0..4 {
-        let (mut out, shifts) = with_tool_nudge_report(|| join(locks.clone()))?;
-        let close = |s: &ToolNudge| !s.kind.perturbs_result() || s.displacement.is_some_and(|d| d <= 0.05 * thickness);
-        if shifts.iter().all(close) && MeshInvariants::compute(&out).watertight {
+    for _ in 0..6 {
+        if let Some(mut out) = join(locks.clone(), 0.05 * thickness)? {
             out.smooth_angle_deg = Some(SMOOTH_DEG);
             return Ok(out);
         }

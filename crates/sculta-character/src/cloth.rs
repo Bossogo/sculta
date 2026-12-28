@@ -8,6 +8,8 @@ use sculta_core::mesh::PolyMesh;
 use sculta_core::primitives::make_sheet;
 use sculta_core::refine::{edges_of, Edge, EdgeMap, Refiner};
 use smallvec::SmallVec;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::f64::consts::{PI, TAU};
 
 const MAX_FACES: usize = 400_000;
@@ -22,6 +24,8 @@ const ROUND: f64 = 0.25;
 const SMOOTH_DEG: f64 = 60.0;
 /// The longest edges, in distances between two creases.
 const COARSEST: f64 = 0.3;
+/// Creases end this far from the middle of the limb, in radii of it.
+const WIDE: f64 = 2.4;
 /// Creases are this much shallower at a time when they do not fit.
 const EASE: f64 = 0.7;
 
@@ -81,10 +85,12 @@ impl Fan {
         if len < 1e-9 * sum * self.radius {
             return (0.0, Vec3::ZERO, f64::INFINITY);
         }
-        let away = away / len;
-        let v = middle / sum + away * self.radius - self.from;
+        let (away, middle) = (away / len, middle / sum);
+        let v = middle + away * self.radius - self.from;
         let far = v.len();
-        if far >= self.reach {
+        // A sleeve can be wide, but what is even farther from the limb is not part of it.
+        let wide = (p - middle).len() / self.radius;
+        if far >= self.reach || wide >= WIDE {
             return (0.0, away, f64::INFINITY);
         }
         let (x, y) = (v.dot(self.out), v.dot(self.along));
@@ -99,12 +105,62 @@ impl Fan {
         let gap = x.hypot(y) / self.pace;
         // Shallow where the creases meet, where they end, and where the cloth is taut.
         let taut = 1.0 - 0.7 * smoothstep(0.1, 1.0, away.dot(self.out));
-        let deep = (0.45 + 0.55 * wild(5)) * smoothstep(0.3, 1.3, x.hypot(y) / self.radius) * (1.0 - smoothstep(0.35 * end, end, far)) * taut;
+        let deep = (0.45 + 0.55 * wild(5)) * smoothstep(0.3, 1.3, x.hypot(y) / self.radius) * (1.0 - smoothstep(0.35 * end, end, far)) * (1.0 - smoothstep(0.7 * WIDE, WIDE, wide)) * taut;
         // Wide and round between two creases, narrow at the bottom of one.
         let s = (PI * (phase - which)).sin();
         let rim = 1.0_f64.hypot(ROUND);
         (deep * (rim - s.hypot(ROUND)) / (rim - ROUND), away, gap)
     }
+}
+
+/// How far every corner is from a bend when walking on the surface, as far as `most`. The trunk can
+/// be right beside an elbow, but it is a long way from there.
+fn walk(mesh: &PolyMesh, bend: Vec3, across: [Vec3; 2], most: f64) -> Vec<f64> {
+    let mut far = vec![f64::INFINITY; mesh.verts.len()];
+    let mut next: BinaryHeap<(Reverse<u64>, usize)> = BinaryHeap::new();
+    // Distances are not negative, so their bits sort like the numbers.
+    let come = |far: &mut [f64], next: &mut BinaryHeap<_>, v: usize, d: f64| {
+        if d < far[v] && d <= most {
+            far[v] = d;
+            next.push((Reverse(d.to_bits()), v));
+        }
+    };
+    // Start all around the limb, on both sides of a thin sleeve: at everything a ray from the
+    // middle of the limb meets until it leaves the cloth.
+    let tris: Vec<[usize; 3]> = (0..mesh.faces.len()).flat_map(|fi| mesh.triangulate_face(fi)).collect();
+    for i in 0..8 {
+        let (sin, cos) = (f64::from(i) * TAU / 8.0).sin_cos();
+        let ray = across[0] * cos + across[1] * sin;
+        let mut hits: Vec<(f64, bool, [usize; 3])> = Vec::new();
+        for &t in &tris {
+            let [a, b, c] = t.map(|v| mesh.verts[v] - bend);
+            let sides = [a.cross(b).dot(ray), b.cross(c).dot(ray), c.cross(a).dot(ray)];
+            let n = (b - a).cross(c - a);
+            if sides.iter().all(|&x| x >= 0.0) || sides.iter().all(|&x| x <= 0.0) {
+                let along = a.dot(n) / n.dot(ray);
+                if along.is_finite() && along > 0.0 {
+                    hits.push((along, n.dot(ray) > 0.0, t));
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out = hits.iter().position(|h| h.1).map_or(0, |i| i + 1);
+        for (along, _, t) in &hits[..out] {
+            let at = bend + ray * *along;
+            t.iter().for_each(|&v| come(&mut far, &mut next, v, (mesh.verts[v] - at).len()));
+        }
+    }
+    let mut around: Vec<SmallVec<[usize; 8]>> = vec![SmallVec::new(); mesh.verts.len()];
+    for t in &tris {
+        (0..3).for_each(|i| around[t[i]].extend([t[(i + 1) % 3], t[(i + 2) % 3]]));
+    }
+    while let Some((Reverse(d), v)) = next.pop() {
+        let d = f64::from_bits(d);
+        if d <= far[v] {
+            around[v].iter().for_each(|&w| come(&mut far, &mut next, w, d + (mesh.verts[w] - mesh.verts[v]).len()));
+        }
+    }
+    far
 }
 
 /// Presses creases into a sleeve or a trouser leg around a bend. `limb` holds the middle of the
@@ -141,12 +197,22 @@ pub fn creases(mesh: &PolyMesh, limb: [Vec3; 3], c: &Creases, fixed: &[bool]) ->
     let mut fixed = fixed.to_vec();
     fixed.resize(verts.len(), false);
     let mut work = Refiner::new(mesh.faces.clone(), mesh.compute_corner_normals().into_iter().map(|n| n.into_iter().collect()).collect());
-    let mut place: Vec<(f64, Vec3, f64)> = verts.iter().map(|&p| fan.at(p)).collect();
+    // Creases fade where the way over the surface is much longer than the straight one: there, the
+    // surface belongs to another part of the body.
+    let straight = |p: Vec3| 1.2 * (p - at).len() + 1.5 * radius;
+    let mut walked = walk(mesh, at, [hinge, inside], 1.25 * (reach + radius) + 3.0 * radius);
+    let put = |p: Vec3, walked: f64| {
+        let (deep, away, gap) = fan.at(p);
+        let own = 1.0 - smoothstep(0.0, radius, walked - straight(p));
+        (deep * own, away, if own > 0.0 { gap } else { f64::INFINITY })
+    };
+    let mut place: Vec<(f64, Vec3, f64)> = verts.iter().zip(&walked).map(|(&p, &d)| put(p, d)).collect();
     let near = |place: &[(f64, Vec3, f64)], v: &[usize]| v.iter().any(|&v| place[v].2.is_finite());
     for fi in 0..mesh.faces.len() {
         // A long face can span the bend with all of its corners outside.
         let far = mesh.face_centroid(fi) - fan.from;
-        if near(&place, &mesh.faces[fi].verts) || far.len() < reach {
+        let own = mesh.faces[fi].verts.iter().any(|&v| walked[v] < straight(verts[v]) + radius);
+        if near(&place, &mesh.faces[fi].verts) || (own && far.len() < reach) {
             work.triangulate(fi, &verts);
         }
     }
@@ -155,7 +221,7 @@ pub fn creases(mesh: &PolyMesh, limb: [Vec3; 3], c: &Creases, fixed: &[bool]) ->
         for f in work.faces.iter().filter(|f| f.verts.len() == 3 && !f.verts.iter().all(|&v| fixed[v])) {
             for (a, b) in edges_of(f) {
                 let len = (verts[a] - verts[b]).len();
-                let (one, two, mid) = (&place[a], &place[b], fan.at(verts[a].lerp(verts[b], 0.5)));
+                let (one, two, mid) = (&place[a], &place[b], put(verts[a].lerp(verts[b], 0.5), 0.5 * (walked[a] + walked[b])));
                 // How far the middle is off when only the ends move, in full depths.
                 let off = (mid.1 * mid.0 - (one.1 * one.0 + two.1 * two.0) * 0.5).len();
                 let near = one.2.min(two.2).min(mid.2);
@@ -178,9 +244,12 @@ pub fn creases(mesh: &PolyMesh, limb: [Vec3; 3], c: &Creases, fixed: &[bool]) ->
         }
         for (e, bulge) in split {
             middle.insert(e, verts.len());
-            let p = verts[e.0].lerp(verts[e.1], 0.5) + bulge;
+            let (mid, far) = (verts[e.0].lerp(verts[e.1], 0.5), 0.5 * (walked[e.0] + walked[e.1]));
+            // Outside of the creases, the surface stays as it is.
+            let p = if put(mid, far).2.is_finite() { mid + bulge } else { mid };
             verts.push(p);
-            place.push(fan.at(p));
+            walked.push(far);
+            place.push(put(p, far));
             fixed.push(fixed[e.0] && fixed[e.1]);
         }
         let changed = work.split(&middle, |e| len(e, &verts));
