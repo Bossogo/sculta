@@ -68,6 +68,8 @@ struct Tidy<'a> {
     seam: &'a mut Seam,
     /// The faces around each vertex.
     star: Vec<SmallVec<[u32; 8]>>,
+    /// Vertices with faces that may turn far away from each other. Folds can only be there.
+    sharp: Vec<bool>,
 }
 
 impl Seam {
@@ -76,9 +78,11 @@ impl Seam {
         for (fi, f) in self.facets.iter().enumerate() {
             f.ring.iter().for_each(|&v| star[v as usize].push(fi as u32));
         }
-        let mut t = Tidy { seam: self, star };
+        let sharp = vec![false; star.len()];
+        let mut t = Tidy { seam: self, star, sharp };
         for _ in 0..3 {
             let collapsed = t.collapse_short();
+            t.find_sharp();
             let flipped = t.flip_thin();
             if collapsed + flipped + t.unfold() == 0 {
                 break;
@@ -95,6 +99,28 @@ impl Seam {
 }
 
 impl Tidy<'_> {
+    fn find_sharp(&mut self) {
+        let normals: Vec<Vec3> = self.seam.facets.iter().map(|f| if f.ring.is_empty() { Vec3::ZERO } else { normal(&self.seam.verts, &f.ring) }).collect();
+        let mut around = vec![Vec3::ZERO; self.star.len()];
+        let rings = || self.seam.facets.iter().zip(&normals).flat_map(|(f, &n)| f.ring.iter().map(move |&v| (v as usize, n)));
+        rings().for_each(|(v, n)| around[v] += n);
+        self.sharp.fill(false);
+        for (v, n) in rings() {
+            // Of two faces that turn away from each other by more than 120 degrees, one is more
+            // than 60 degrees off any direction.
+            if n.dot(around[v]) <= 0.51 * n.len() * around[v].len() {
+                self.sharp[v] = true;
+            }
+        }
+    }
+
+    /// Notes that the faces around `u` change.
+    fn touch(&mut self, u: usize) {
+        for &f in &self.star[u] {
+            self.seam.facets[f as usize].ring.iter().for_each(|&w| self.sharp[w as usize] = true);
+        }
+    }
+
     fn collapse_short(&mut self) -> usize {
         let limit = (SHORT * self.seam.h).powi(2);
         let mut done = 0;
@@ -188,6 +214,7 @@ impl Tidy<'_> {
             }
         }
 
+        self.touch(u as usize);
         for &f in &faces {
             let ring = &mut self.seam.facets[f as usize].ring;
             if ring.contains(&v) {
@@ -211,7 +238,7 @@ impl Tidy<'_> {
     fn unfold(&mut self) -> usize {
         let mut done = 0;
         for u in 0..self.star.len() {
-            if self.star[u].is_empty() || self.seam.rank[u] != Rank::Blend {
+            if !self.sharp[u] || self.star[u].is_empty() || self.seam.rank[u] != Rank::Blend {
                 continue;
             }
             let ring_of = |f: u32| &self.seam.facets[f as usize].ring;
@@ -244,9 +271,12 @@ impl Tidy<'_> {
                     best = (flat, p);
                 }
             }
-            done += usize::from(best.1 != was);
             verts[u] = best.1;
             self.seam.verts = verts;
+            if best.1 != was {
+                self.touch(u);
+                done += 1;
+            }
         }
         done
     }
@@ -277,6 +307,9 @@ impl Tidy<'_> {
         let n0 = normal(verts, &[x, y, z]);
         let h0 = height(verts, &[x, y, z], n0);
         let thin = h0 <= THIN * self.seam.h;
+        if !thin && ![x, y, z].iter().any(|&v| self.sharp[v as usize]) {
+            return false;
+        }
         let len = |a: u32, b: u32| (verts[a as usize] - verts[b as usize]).len_sq();
         let mut sides = [(x, y, z), (y, z, x), (z, x, y)];
         sides.sort_shared_by(|p, q| len(q.0, q.1).total_cmp(&len(p.0, p.1)));
@@ -327,7 +360,10 @@ impl Tidy<'_> {
             }
         }
         for (id, ring) in old.into_iter().zip(new) {
-            ring.iter().for_each(|&w| self.star[w as usize].push(id));
+            for &w in &ring {
+                self.star[w as usize].push(id);
+                self.sharp[w as usize] = true;
+            }
             self.seam.facets[id as usize] = Facet { ring, from };
         }
     }
