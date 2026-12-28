@@ -1935,13 +1935,14 @@ struct SurfTri {
     aabb: crate::math::Aabb,
 }
 
-struct SurfaceQuery {
+/// Finds the nearest point of a part, and what a ray hits.
+pub struct SurfaceQuery {
     tris: Vec<SurfTri>,
     bvh: crate::bvh4::Bvh4,
 }
 
 impl SurfaceQuery {
-    fn build(mesh: &PolyMesh) -> Result<Self, String> {
+    pub fn build(mesh: &PolyMesh) -> Result<Self, String> {
         use crate::math::Aabb;
         let mut raw_tris: Vec<([usize; 3], Vec3, f64)> = Vec::with_capacity(mesh.faces.len() * 2);
         let mut vert_tris: Vec<SmallVec<[usize; 8]>> = vec![SmallVec::new(); mesh.verts.len()];
@@ -1963,7 +1964,7 @@ impl SurfaceQuery {
             }
         }
         if raw_tris.is_empty() {
-            return Err("map_surface: target mesh has no valid triangles".into());
+            return Err("the surface has no valid triangles".into());
         }
         // Crease-aware area-weighted vertex normals (exclude faces > 60 deg away so flat caps
         // never tilt smooth cylindrical/lofted side normals).
@@ -1998,7 +1999,7 @@ impl SurfaceQuery {
     }
 
     /// Nearest ray hit (`t >= 0`) returning `(t, hit_point, smooth_outward_normal)`.
-    fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3, Vec3)> {
+    pub fn raycast(&self, origin: Vec3, dir: Vec3) -> Option<(f64, Vec3, Vec3)> {
         let mut best_t = f64::INFINITY;
         let mut best_hit: Option<(Vec3, Vec3)> = None;
         self.bvh
@@ -2026,7 +2027,7 @@ impl SurfaceQuery {
     }
 
     /// Closest surface point to `p`, returning `(point, smooth_outward_normal)`.
-    fn closest_point(&self, p: Vec3) -> (Vec3, Vec3) {
+    pub fn closest_point(&self, p: Vec3) -> (Vec3, Vec3) {
         let query = crate::math::Aabb { min: p, max: p };
         let mut best_d2 = f64::INFINITY;
         let mut best_pn = (self.tris[0].v[0], self.tris[0].fnrm);

@@ -1,0 +1,44 @@
+# A little stone golem by night. The runes, eyes and crystals glow, each as far as its
+# emissive_strength says. `studio(...)` is the only line about light: without it, the
+# preview is the plain studio view.
+#
+# sculta eval --scene --view iso --size 1200 --render out.png 05_glow_and_soft_light.sculta
+units("mm")
+studio(light="soft", bloom=1, background="dark")
+
+# One body from smooth blends. Front is -Y.
+_leg = sphere(9, segs=48) | scale(1, 1.05, 1.25) | move(12, 0, 9)
+_foot = sphere(9, segs=48) | scale(1, 1.3, 0.62) | move(13, -5, 4)
+_arm = sweep(circle2d(5.5, 24), bezier([(18, 0, 47), (33, 0, 46), (33, -8, 30), (30, -14, 21)]), scales=[1.0, 0.95, 1.25, 1.5], cap="round")
+_fist = sphere(9.5, segs=48) | move(29.5, -15, 18)
+_side = _leg | smooth_add(_foot, 4, voxel_size=0.8)
+_limb = _arm | smooth_add(_fist, 4, voxel_size=0.8)
+_body = sphere(22, segs=64) | scale(1, 0.85, 1.05) | move(0, 0, 36)
+_head = sphere(14, segs=64) | scale(1.12, 0.95, 0.86) | move(0, -4, 63)
+golem = _body
+ | smooth_add(_head, 5, voxel_size=0.9)
+ | smooth_add(_side, 6, voxel_size=0.9) | smooth_add(_side | mirror(x, union=false), 6, voxel_size=0.9)
+ | smooth_add(_limb, 6, voxel_size=0.9) | smooth_add(_limb | mirror(x, union=false), 6, voxel_size=0.9)
+ | mat("stone", color=(0.47, 0.50, 0.56), roughness=0.85)
+
+# Eyes, and runes that are drawn onto the stone and then lit.
+_eye = [(2.6, 0.2), (4.6, 2.3), (8.6, 2.6), (9.6, 0.6), (6.4, -1.0)]
+golem = golem
+ | imprint([_eye, [(-x, z) for (x, z) in _eye]], at=(0, 0, 63), color=(0.25, 0.85, 0.95), tag="eyes")
+ | imprint([regpoly2d(6, 8.5), regpoly2d(6, 6.7)], at=(0, 0, 37), color=(0.25, 0.85, 0.95), tag="rune")
+ | imprint(regpoly2d(6, 3), at=(0, 0, 37), color=(0.25, 0.85, 0.95), tag="core")
+ | imprint([[(0, 47.5), (0, 52)], [(8, 32.5), (13, 30)], [(-8, 32.5), (-13, 30)]], width=1.6, color=(0.25, 0.85, 0.95), tag="lines")
+ | mat("eyes", emissive=(0.12, 0.75, 1.0), emissive_strength=4, faces="eyes")
+ | mat("rune", emissive=(0.12, 0.75, 1.0), emissive_strength=2, faces="rune")
+ | mat("core", emissive=(0.12, 0.75, 1.0), emissive_strength=6, faces="core")
+ | mat("lines", emissive=(0.12, 0.75, 1.0), emissive_strength=1, faces="lines")
+
+# The same crystal four times, each twice as strong as the one before.
+_crystal = loft([(0, regpoly2d(6, 3)), (11, regpoly2d(6, 3.6)), (17, regpoly2d(6, 0.4))])
+def shard(x, y, k, name) = _crystal | rot(0, 8, 7*x) | move(x, y, -0.5) | mat(name, color=(1.0, 0.55, 0.25), emissive=(1.0, 0.42, 0.12), emissive_strength=k)
+shard1 = shard(-42, -34, 0.5, "ember1")
+shard2 = shard(-19, -40, 1, "ember2")
+shard3 = shard(8, -41, 2, "ember3")
+shard4 = shard(36, -36, 4, "ember4")
+
+ground = cyl(68, 5, segs=96, z0=-5) | mat("ground", color=(0.30, 0.31, 0.36), roughness=0.9)

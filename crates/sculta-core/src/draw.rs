@@ -7,9 +7,9 @@
 //!
 //! Only what can be seen from the direction is drawn on: not the back, nor what is hidden.
 
-use crate::bvh4::Bvh4;
+use crate::deform::SurfaceQuery;
 use crate::fasthash::{FastMap, FastSet};
-use crate::math::{Aabb, Vec3};
+use crate::math::Vec3;
 use crate::mesh::{Face, Material, PolyMesh};
 use crate::ops::ImprintCurve;
 use crate::refine::{edges_of, Edge, EdgeMap, Refiner};
@@ -281,54 +281,6 @@ fn bounds(pts: &[P2]) -> (P2, P2) {
     })
 }
 
-/// Tells what hides a point from the viewer.
-struct Sight {
-    tris: Vec<[Vec3; 3]>,
-    tree: Bvh4,
-    toward: Vec3,
-    /// How far in front of a point something has to be to hide it.
-    gap: f64,
-}
-
-impl Sight {
-    fn new(mesh: &PolyMesh, toward: Vec3) -> Self {
-        let tris: Vec<[Vec3; 3]> = (0..mesh.faces.len())
-            .flat_map(|fi| mesh.triangulate_face_corners(fi).into_iter().map(move |t| t.map(|c| mesh.verts[mesh.faces[fi].verts[c]])))
-            .collect();
-        let tree = Bvh4::build(
-            tris.len(),
-            |i| {
-                let [a, b, c] = tris[i];
-                Aabb { min: a.min(b).min(c), max: a.max(b).max(c) }
-            },
-            |i| tris[i][0] + tris[i][1] + tris[i][2],
-        );
-        Self { tris, tree, toward, gap: 1e-4 * mesh.aabb().size().len() }
-    }
-
-    fn sees(&self, p: Vec3) -> bool {
-        let mut nearest = f64::INFINITY;
-        self.tree.traverse_ray_ordered(p, self.toward, self.gap, &mut nearest, |leaf, nearest| {
-            for &ti in leaf {
-                let [a, b, c] = self.tris[ti as usize];
-                let (u, v) = (b - a, c - a);
-                let q = self.toward.cross(v);
-                let det = u.dot(q);
-                if det.abs() < 1e-14 * u.len() * v.len() {
-                    continue;
-                }
-                let s = (p - a) * (1.0 / det);
-                let r = s.cross(u);
-                let (x, y, t) = (s.dot(q), self.toward.dot(r), v.dot(r));
-                if x >= 0.0 && y >= 0.0 && x + y <= 1.0 && t > self.gap && t < *nearest {
-                    *nearest = t;
-                }
-            }
-        });
-        nearest.is_infinite()
-    }
-}
-
 /// What to do with the drawn area.
 pub struct Ink<'a> {
     /// Draws on these faces only.
@@ -351,7 +303,10 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
     let mut verts = mesh.verts.clone();
     let mut flat: Vec<P2> = verts.iter().map(|&p| view.flat(p)).collect();
     let mut work = Refiner::new(mesh.faces.clone(), mesh.compute_corner_normals().into_iter().map(SmallVec::from_vec).collect());
-    let sight = Sight::new(mesh, view.toward);
+    // How far in front of a point something has to be to hide it.
+    let gap = view.toward * (1e-4 * mesh.aabb().size().len());
+    let surface = SurfaceQuery::build(mesh)?;
+    let sees = |p: Vec3| surface.raycast(p + gap, view.toward).is_none();
 
     // The faces that can take part of the drawing, and all pieces of them later on.
     let on_paper = |f: &Face, flat: &[P2]| {
@@ -369,7 +324,7 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
                 return false;
             }
             let c = mesh.face_centroid(fi);
-            sight.sees(c) || f.verts.iter().any(|&v| sight.sees(c + (mesh.verts[v] - c) * 0.9))
+            sees(c) || f.verts.iter().any(|&v| sees(c + (mesh.verts[v] - c) * 0.9))
         })
         .collect();
     if !open.contains(&true) {
@@ -456,7 +411,7 @@ pub fn draw(mesh: &PolyMesh, outlines: &[Outline], view: &View, ink: &Ink<'_>) -
         // The middle of a face with a corner off the outline is on the same side as that corner.
         let c = out.face_centroid(fi);
         let inside = out.faces[fi].verts.iter().filter_map(|v| side.get(v)).find(|&&s| s != 0).map_or_else(|| shape.holds(view.flat(c)), |&s| s > 0);
-        if !inside || !on_paper(&out.faces[fi], &flat) || !sight.sees(c + view.toward * sight.gap) {
+        if !inside || !on_paper(&out.faces[fi], &flat) || !sees(c + gap) {
             continue;
         }
         any = true;

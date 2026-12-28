@@ -19,7 +19,9 @@ use std::sync::{Arc, OnceLock};
 mod blend;
 mod camera;
 pub(crate) mod checksum;
+mod look;
 mod projection;
+pub use look::Look;
 pub(crate) use projection::ProjectionCache;
 #[cfg(fastlibjpeg)]
 mod jpeg;
@@ -3776,7 +3778,7 @@ impl Framebuffer {
         }
     }
 
-    fn draw_label(&mut self, mut x: i32, y: i32, text: &str) {
+    fn draw_label(&mut self, mut x: i32, y: i32, text: &str, [r, g, b]: [u8; 3]) {
         for ch in text.bytes() {
             let glyph = Self::glyph_3x5(ch);
             for (row, &bits) in glyph.iter().enumerate() {
@@ -3784,7 +3786,7 @@ impl Framebuffer {
                     if (bits >> (2 - col)) & 1 != 0 {
                         for dy in 0..2 {
                             for dx in 0..2 {
-                                self.set_px(x + col * 2 + dx, y + row as i32 * 2 + dy, 70, 82, 102);
+                                self.set_px(x + col * 2 + dx, y + row as i32 * 2 + dy, r, g, b);
                             }
                         }
                     }
@@ -4233,6 +4235,8 @@ pub struct PreviewOptions {
     pub aa: bool,
     /// Optional explicit dihedral crease-angle threshold in degrees for feature-edge lines (#788).
     pub crease_angle_deg: Option<f64>,
+    /// Opt-in light, glow and background of shaded named views.
+    pub look: Look,
 }
 
 /// Available preview codecs. Explicit PNG entry points always remain lossless.
@@ -5271,7 +5275,7 @@ mod quad_pool {
         }
 
         if !job.options.hide_labels {
-            fb.draw_label(8, 8, label);
+            fb.draw_label(8, 8, label, [70, 82, 102]);
             let lx1 = 8 + label.len() as i32 * 8;
             fb.record_dirty(8, 8, lx1, 18);
             fb.mark_row_rect(8, 8, lx1, 18);
@@ -5564,11 +5568,12 @@ fn render_framebuffer(
         batches[0].1;
     debug_assert!(parts.len() == 1 || (frame.is_none() && translucent_faces.is_empty()));
     let blend_faces = blend::prepare(mesh, face_normals, translucent_faces);
+    let look = if frame.is_none() && options.mode == RenderMode::Shaded { options.look } else { Look::default() };
     let vertices = || parts.iter().flat_map(|p| &p.mesh.verts);
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
-        let ss = if options.aa && frame.is_none() && width <= 2048 && height <= 2048 {
+        let ss = if (options.aa || look.soft) && frame.is_none() && width <= 2048 && height <= 2048 {
             2usize
         } else {
             1usize
@@ -5594,6 +5599,7 @@ fn render_framebuffer(
             && full_vp_coverage
             && views.len() == 4
             && frame.is_none()
+            && look == Look::default()
             && translucent_faces.is_empty()
             && width >= 256
             && height >= 256
@@ -5633,6 +5639,9 @@ fn render_framebuffer(
             let mut projected_parts = Vec::new();
             let alpha_dirty_ready =
                 fb.reset_for_frame(rw, rh, !skip_bg, options.transparent, full_vp_coverage);
+            if let Some(color) = look.background.filter(|_| !skip_bg) {
+                look::backdrop(&mut fb, color);
+            }
             fb.row_bounds_quad = views.len() > 1;
             let mesh_size = projection::world_extents(parts);
             let mut deferred_overlays: Vec<DeferredOverlay<'_>> = Vec::with_capacity(views.len());
@@ -5749,6 +5758,9 @@ fn render_framebuffer(
                             translucent_indices.push((depths[group] as f32, group, ti, back_facing));
                             continue;
                         }
+                        if look.soft {
+                            continue;
+                        }
                         let p0 = proj_verts[g.verts[0] as usize];
                         let p1 = proj_verts[g.verts[1] as usize];
                         let p2 = proj_verts[g.verts[2] as usize];
@@ -5801,6 +5813,11 @@ fn render_framebuffer(
                     }
                 }
 
+                let lens = look::Lens { cam, vp };
+                if look.soft {
+                    look::soft_light(&mut fb, parts, &batches, &proj_verts, &lens, ss);
+                }
+
                 fb.record_dirty(ssao_vp.0, ssao_vp.1, ssao_vp.2, ssao_vp.3);
                 if options.transparent {
                     let Framebuffer { alpha, zbuf, .. } = &mut *fb;
@@ -5831,7 +5848,7 @@ fn render_framebuffer(
                 } else {
                     [32, 42, 58]
                 };
-                for (part, (base, draws)) in parts.iter().zip(&batches) {
+                for (part, (base, draws)) in parts.iter().zip(&batches).filter(|_| look.has_lines()) {
                     let edges = if use_part_cache {
                         part.topology.as_ref().map_or(&draws.feature_edges, |data| &data.edges)
                     } else {
@@ -5844,7 +5861,9 @@ fn render_framebuffer(
                 }
 
                 // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-                apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+                if look.has_lines() {
+                    apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+                }
                 if *label == "ISO" && !options.transparent {
                     if let Some(ref m) = ortho_metrics {
                         let ssf = ss as f64;
@@ -5903,6 +5922,9 @@ fn render_framebuffer(
                     }
                 }
 
+                if look.bloom > 0.0 {
+                    look::bloom(&mut fb, parts, &proj_verts, look.bloom, &lens);
+                }
                 deferred_overlays.push(DeferredOverlay {
                     label,
                     vp: *orig_vp,
@@ -5951,6 +5973,8 @@ fn render_framebuffer(
                 }
                 fb.w = width;
                 fb.h = height;
+            }
+            if ss == 2 || look != Look::default() {
                 fb.row_bounds_valid = false;
                 fb.dirty_overflow = true;
                 fb.bg_valid = false;
@@ -6005,7 +6029,7 @@ fn render_framebuffer(
                     let ly0 = orig_vp.1 + 8;
                     let lx1 = lx0 + tag.len() as i32 * 8;
                     let ly1 = ly0 + 10;
-                    fb.draw_label(lx0, ly0, tag);
+                    fb.draw_label(lx0, ly0, tag, look.label_color());
                     fb.record_dirty(lx0, ly0, lx1, ly1);
                     fb.mark_row_rect(lx0, ly0, lx1, ly1);
                 }
@@ -6133,7 +6157,18 @@ pub fn render_view_bytes(
     view: &str,
     format: PreviewFormat,
 ) -> Result<Vec<u8>, String> {
-    render_view(&[PreviewPart::new(mesh)], size, view, PreviewOptions::default(), format)
+    render_view_bytes_with_options(mesh, size, view, PreviewOptions::default(), format)
+}
+
+/// Render a named view with explicit settings and encoding.
+pub fn render_view_bytes_with_options(
+    mesh: &PolyMesh,
+    size: usize,
+    view: &str,
+    options: PreviewOptions,
+    format: PreviewFormat,
+) -> Result<Vec<u8>, String> {
+    render_view(&[PreviewPart::new(mesh)], size, view, options, format)
 }
 
 pub(crate) fn render_view(

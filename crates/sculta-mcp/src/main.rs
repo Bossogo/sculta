@@ -7,7 +7,7 @@
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or inline previews
 
 use sculta_core::invariants::DisplayVolume;
-use sculta_core::render::{preview_size, render_view_bytes, PreviewFormat};
+use sculta_core::render::{preview_size, render_view_bytes_with_options, PreviewFormat};
 use sculta_core::Scene;
 use sculta_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
@@ -480,7 +480,7 @@ fn export_single_path(
         let opts = sculta_core::render::PreviewOptions {
             mode,
             unit_label: Some(scene.unit.symbol()),
-            ..Default::default()
+            ..scene.preview_options()
         };
         let bytes = if is_scene {
             scene
@@ -488,12 +488,7 @@ fn export_single_path(
                 .map_err(|e| format!("ERR: {e}"))?
         } else {
             let mesh = scene.mesh_view(part).map_err(|e| format!("ERR: {e}"))?;
-            if format == PreviewFormat::Png {
-                sculta_core::render::render_view_png_with_options(&mesh, size, view, opts)
-                    .map_err(|e| format!("ERR: {e}"))?
-            } else {
-                render_view_bytes(&mesh, size, view, format).map_err(|e| format!("ERR: {e}"))?
-            }
+            render_view_bytes_with_options(&mesh, size, view, opts, format).map_err(|e| format!("ERR: {e}"))?
         };
         std::fs::write(&path, &bytes).map_err(|e| format!("ERR: {e}"))?;
         scene.mark_rendered();

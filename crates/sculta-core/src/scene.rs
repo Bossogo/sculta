@@ -270,6 +270,7 @@ pub struct SceneSnapshot {
     export_settings: ExportSettings,
     cameras: Vec<SceneCamera>,
     lights: Vec<SceneLight>,
+    look: crate::render::Look,
     /// Monotonic checkpoint save order (0 for undo/tx snapshots; >0 for saved checkpoints).
     saved_seq: u64,
 }
@@ -350,6 +351,7 @@ struct SceneMeta {
     chord_cap_exceeded: bool,
     cameras: Vec<SceneCamera>,
     lights: Vec<SceneLight>,
+    look: crate::render::Look,
 }
 
 #[derive(Debug, Clone)]
@@ -1201,8 +1203,7 @@ impl Scene {
         part_opt: Option<&str>,
         size: usize,
     ) -> Result<(), SceneError> {
-        let mesh = self.mesh_view(part_opt)?;
-        crate::render::render_quad_png(&mesh, path, size).map_err(SceneError::OpFailed)
+        self.render_preview_view(path, part_opt, size, "quad")
     }
 
     pub fn render_preview_view(
@@ -1213,7 +1214,8 @@ impl Scene {
         view: &str,
     ) -> Result<(), SceneError> {
         let mesh = self.mesh_view(part_opt)?;
-        crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
+        crate::render::render_view_png_file_with_options(&mesh, path, size, view, self.preview_options())
+            .map_err(SceneError::OpFailed)
     }
 
     /// Render a 2x2 studio quad preview PNG of ALL named parts in the scene combined.
@@ -1247,6 +1249,9 @@ impl Scene {
         if opts.unit_label.is_none() {
             opts.unit_label = Some(self.unit.symbol());
         }
+        if opts.look == crate::render::Look::default() {
+            opts.look = self.meta.look;
+        }
         crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
             .map_err(SceneError::OpFailed)
     }
@@ -1262,6 +1267,9 @@ impl Scene {
         let mesh = self.merged_scene_mesh()?;
         if opts.unit_label.is_none() {
             opts.unit_label = Some(self.unit.symbol());
+        }
+        if opts.look == crate::render::Look::default() {
+            opts.look = self.meta.look;
         }
         crate::render::render_view_png_file_with_options(&mesh, path, size, view, opts)
             .map_err(SceneError::OpFailed)
@@ -1319,7 +1327,7 @@ impl Scene {
         let opts = crate::render::PreviewOptions {
             mode,
             unit_label: Some(self.unit.symbol()),
-            ..Default::default()
+            ..self.preview_options()
         };
         crate::render::render_view_png_with_options(&mesh, size, view, opts)
             .map_err(SceneError::OpFailed)
@@ -1336,7 +1344,7 @@ impl Scene {
         let opts = crate::render::PreviewOptions {
             mode,
             unit_label: Some(self.unit.symbol()),
-            ..Default::default()
+            ..self.preview_options()
         };
         crate::render::render_view_png_with_options(&mesh, size, view, opts)
             .map_err(SceneError::OpFailed)
@@ -1350,7 +1358,8 @@ impl Scene {
         view: &str,
     ) -> Result<Vec<u8>, SceneError> {
         let mesh = self.mesh_view(part_opt)?;
-        crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
+        crate::render::render_view_png_with_options(&mesh, size, view, self.preview_options())
+            .map_err(SceneError::OpFailed)
     }
 
     /// Render a 2x2 studio quad preview PNG of ALL named parts in the scene directly to in-memory bytes.
@@ -1364,7 +1373,7 @@ impl Scene {
         size: usize,
         view: &str,
     ) -> Result<Vec<u8>, SceneError> {
-        self.render_scene_preview(size, view, PreviewOptions::default(), PreviewFormat::Png)
+        self.render_scene_preview(size, view, self.preview_options(), PreviewFormat::Png)
     }
 
     /// Export a vector PDF 1.4 blueprint of a single part (or last modified part) (#338).
@@ -1501,6 +1510,16 @@ impl Scene {
     /// Add a glTF 2.0 `KHR_lights_punctual` scene light (#472).
     pub fn add_light(&mut self, light: SceneLight) {
         self.meta.lights.push(light);
+    }
+
+    /// Sets the light, glow and background of this scene's previews.
+    pub fn set_look(&mut self, look: crate::render::Look) {
+        self.meta.look = look;
+    }
+
+    /// Default preview settings with this scene's look.
+    pub fn preview_options(&self) -> PreviewOptions {
+        PreviewOptions { look: self.meta.look, ..PreviewOptions::default() }
     }
 
     /// Cameras attached to this scene.
@@ -2241,6 +2260,7 @@ impl Scene {
             export_settings: self.export_settings,
             cameras: self.meta.cameras.clone(),
             lights: self.meta.lights.clone(),
+            look: self.meta.look,
             saved_seq,
         }
     }
@@ -2261,6 +2281,7 @@ impl Scene {
         self.export_settings = snap.export_settings;
         self.meta.cameras = snap.cameras;
         self.meta.lights = snap.lights;
+        self.meta.look = snap.look;
     }
 
     /// Execute `f` inside an isolated transaction: commits on `Ok`, rolls back completely on `Err`.

@@ -562,7 +562,7 @@ pub unsafe extern "C" fn sculta_session_export(
         let bytes_res = match ext.as_str() {
             "png" => {
                 let sz = if size == 0 { 512 } else { size as usize };
-                sculta_core::render::render_quad_png_bytes(&mesh, sz)
+                sculta_core::render::render_view_png_with_options(&mesh, sz, "quad", scene.preview_options())
             }
             "svg" => {
                 let title = part_opt.as_deref().unwrap_or("SCULTA PART");
@@ -676,7 +676,7 @@ pub unsafe extern "C" fn sculta_session_export_png_view(
             Err(e) => return s.set_err(e.to_string()),
         };
         let sz = if size == 0 { 512 } else { size as usize };
-        match sculta_core::render::render_view_png_bytes(&mesh, sz, &view) {
+        match sculta_core::render::render_view_png_with_options(&mesh, sz, &view, scene.preview_options()) {
             Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e),
         }
@@ -792,7 +792,7 @@ pub unsafe extern "C" fn sculta_session_export_view_png_mode(
             hide_labels: hide_labels != 0,
             mode,
             unit_label: Some(scene.unit.symbol()),
-            ..Default::default()
+            ..scene.preview_options()
         };
         let res = mesh.and_then(|m| {
             sculta_core::render::render_view_png_with_options(&m, sz, &view, options)
@@ -854,7 +854,7 @@ pub unsafe extern "C" fn sculta_session_export_view_png_opts(
             transparent: transparent != 0,
             hide_labels: hide_labels != 0,
             unit_label: Some(scene.unit.symbol()),
-            ..Default::default()
+            ..scene.preview_options()
         };
         let res = if is_scene != 0 {
             scene.render_scene_preview(sz, &view, options, sculta_core::render::PreviewFormat::Png)

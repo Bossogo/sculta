@@ -11,6 +11,7 @@ sculta eval --scene --view iso --size 1200 --aa --render out.png examples/charac
 | --- | --- |
 | [Smooth blends](#smooth-blends) | Yes |
 | [Drawing on surfaces](#drawing-on-surfaces) | Yes |
+| [Glow and soft light](#glow-and-soft-light) | Yes |
 | [Skeletons](#skeletons) | No. Build with `--features characters` |
 
 ## Smooth blends
@@ -92,6 +93,32 @@ head = head
 [`04_drawn_face.sculta`](../../examples/characters/04_drawn_face.sculta) draws a whole face in 12 steps.
 
 ![A face drawn onto a plain head](../../examples/characters/04_drawn_face.png)
+
+## Glow and soft light
+
+One line anywhere in a script changes how its previews look. Without it they stay as they are.
+
+```text
+studio(light="soft", bloom=1, background="dark")
+core = sphere(4) | mat("core", color=(1, 0.5, 0.2), emissive=(1, 0.4, 0.1), emissive_strength=4)
+```
+
+| Argument | |
+| --- | --- |
+| `light="soft"` | A wide lamp and a bright dome instead of the studio lights. Parts cast soft shadows, and folds and gaps get darker by themselves. `"studio"` is the default |
+| `bloom=1` | How far materials with `emissive` glow into their surroundings, from 0 (off) to 10. The glow is as strong as `emissive_strength` says: twice the strength, twice the light |
+| `background=` | `"dark"` or a color `(r, g, b)`. A glow hardly shows on the light studio background |
+| `lines=` | Edge lines and silhouettes. Off with soft light and on without it, unless you set it |
+
+- It works in shaded previews of every named view, for one part or the whole scene. The `section`, `wire` and `scale` modes and `sculta render --camera` keep the plain look.
+- Only visible faces glow. A lamp behind a wall does not shine through it, and one inside glass does.
+- The glow is added to the picture, so it does not light up other parts. With `transparent` output it brings its own opacity.
+- Soft light always smooths edges like `--aa`, up to 2048 pixels. A scene of 40,000 faces takes about 0.3 s more on a 4-core machine.
+- It belongs to the preview only. Exports carry the same `emissive` materials with or without it.
+
+[`05_glow_and_soft_light.sculta`](../../examples/characters/05_glow_and_soft_light.sculta) in the plain studio view, and with the line above. The strength of the crystals doubles from left to right.
+
+![A golem in the plain view and with glow and soft light](../../examples/characters/05_glow_and_soft_light.png)
 
 ## Skeletons
 

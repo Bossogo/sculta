@@ -2,12 +2,20 @@
 
 /// Minimal RFC 1951 fixed-Huffman + PNG Sub-filter RGB decoder matching `sculta_core::render`.
 pub fn decode_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (width, height, channels, rgb) = decode_png(png);
+    assert_eq!(channels, 3, "expected truecolor RGB");
+    (width, height, rgb)
+}
+
+/// Width, height, channels per pixel (3, or 4 with alpha) and the samples.
+pub fn decode_png(png: &[u8]) -> (u32, u32, usize, Vec<u8>) {
     assert!(png.len() > 33, "PNG too short");
     assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "invalid PNG signature");
 
     let mut pos = 8usize;
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut channels = 0usize;
     let mut idat = Vec::new();
     let mut saw_iend = false;
 
@@ -22,7 +30,11 @@ pub fn decode_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
                 width = u32::from_be_bytes(data[0..4].try_into().expect("4-byte width"));
                 height = u32::from_be_bytes(data[4..8].try_into().expect("4-byte height"));
                 assert_eq!(data[8], 8, "expected 8-bit depth");
-                assert_eq!(data[9], 2, "expected truecolor RGB");
+                channels = match data[9] {
+                    2 => 3,
+                    6 => 4,
+                    other => panic!("expected truecolor, got color type {other}"),
+                };
             }
             b"IDAT" => idat.extend_from_slice(data),
             b"IEND" => {
@@ -101,7 +113,7 @@ pub fn decode_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
         data: &idat[2..idat.len() - 4],
         bit_pos: 0,
     };
-    let mut raw = Vec::with_capacity((height as usize) * (1 + width as usize * 3));
+    let mut raw = Vec::with_capacity((height as usize) * (1 + width as usize * channels));
     loop {
         let bfinal = br.read_bit();
         let btype = br.read_bits_lsb(2);
@@ -128,7 +140,7 @@ pub fn decode_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
         }
     }
 
-    let row_bytes = width as usize * 3;
+    let row_bytes = width as usize * channels;
     let stride = 1 + row_bytes;
     assert_eq!(raw.len(), height as usize * stride, "unexpected decoded scanline byte count");
 
@@ -141,12 +153,12 @@ pub fn decode_png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
             0 => dst.copy_from_slice(src),
             1 => {
                 for x in 0..row_bytes {
-                    let left = if x >= 3 { dst[x - 3] } else { 0 };
+                    let left = if x >= channels { dst[x - channels] } else { 0 };
                     dst[x] = src[x].wrapping_add(left);
                 }
             }
             other => panic!("unexpected PNG filter type {other}"),
         }
     }
-    (width, height, rgb)
+    (width, height, channels, rgb)
 }

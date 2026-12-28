@@ -1,6 +1,6 @@
 //! sculta: Unix-composable headless 3D modeling CLI for AI agents.
 
-use sculta_core::render::{render_view_bytes, PreviewFormat};
+use sculta_core::render::{render_view_bytes_with_options, PreviewFormat};
 use sculta_core::{LintOptions, LintProfile, MeshInvariants, Scene, Unit};
 use sculta_lang::{
     eval_script_typed, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
@@ -1189,7 +1189,7 @@ fn main() {
                         mode: render_mode,
                         aa: render_aa,
                         unit_label: Some(scene.unit.symbol()),
-                        ..Default::default()
+                        ..scene.preview_options()
                     };
                     let res = if let Some(ref path) = camera_path {
                         let mesh = if export_scene { scene.scene_mesh_view() } else { scene.mesh_view(None) }
@@ -1203,16 +1203,7 @@ fn main() {
                         let mesh = scene
                             .mesh_view(None)
                             .unwrap_or_else(|e| fail_output(format!("render failed: {e}")));
-                        if format == PreviewFormat::Png {
-                            sculta_core::render::render_view_png_with_options(
-                                &mesh,
-                                render_size,
-                                &render_view,
-                                preview_opts,
-                            )
-                        } else {
-                            render_view_bytes(&mesh, render_size, &render_view, format)
-                        }
+                        render_view_bytes_with_options(&mesh, render_size, &render_view, preview_opts, format)
                     }
                     .and_then(|bytes| std::fs::write(out, bytes).map_err(|e| format!("write {}: {e}", out.display())));
                     if let Err(e) = res {

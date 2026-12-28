@@ -1086,6 +1086,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "camera" => 4,
         "light" => 5,
         "sun" => 4,
+        "studio" => 3,
         "box_uv" => 3,
         "offset" => 2,
         "smooth" => 3,
@@ -1255,6 +1256,7 @@ const CALL_NAMES: &[&str] = &[
     "undo",
     "units",
     "unit",
+    "studio",
     "chord_tol",
     "del",
     "remove",
@@ -1578,6 +1580,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "camera" => &["eye", "at", "pos", "target", "look_at", "up", "fov", "fov_deg", "znear", "zfar", "name"],
         "light" => &["kind", "type", "at", "pos", "target", "look_at", "color", "intensity", "inner_cone", "outer_cone", "name"],
         "sun" => &["at", "pos", "dir", "target", "color", "intensity", "name"],
+        "studio" => &["light", "bloom", "background", "lines"],
         "box_uv" => &["mesh", "part", "scale", "s", "axis", "rect", "atlas"],
         "offset" => &["mesh", "part", "d", "dist", "distance", "offset"],
         "load_scene" => &["path", "yup", "frames"],
@@ -2556,7 +2559,8 @@ impl<'a> Parser<'a> {
                 ))
             }
         };
-        if is_builtin_name(&macro_name) {
+        // `studio` came later than scripts that may have a macro of that name.
+        if is_builtin_name(&macro_name) && macro_name != "studio" {
             return Err(format!(
                 "line {def_line}: cannot redefine built-in '{macro_name}'"
             ));
@@ -4921,6 +4925,29 @@ impl<'a> Parser<'a> {
                     inner_cone_deg,
                     outer_cone_deg,
                 });
+                return Ok(Val::Bool(true));
+            }
+            "studio" => {
+                let soft = match kw.get("light").or(pos.first()).map(|v| v.as_str(&ctx)).transpose()? {
+                    None | Some("studio") => false,
+                    Some("soft") => true,
+                    Some(other) => return Err(format!("{ctx}: unknown light \"{other}\" (expected \"soft\" or \"studio\")")),
+                };
+                let bloom = get_num_any(1, &["bloom"], Some(0.0))?;
+                if !(0.0..=10.0).contains(&bloom) {
+                    return Err(format!("{ctx}: bloom must be between 0 and 10 (got {bloom})"));
+                }
+                let background = match kw.get("background").or(pos.get(2)) {
+                    None => None,
+                    Some(Val::Str(s)) if s == "dark" => Some([0.10, 0.11, 0.14]),
+                    Some(Val::Str(s)) => return Err(format!("{ctx}: unknown background \"{s}\" (expected \"dark\" or (r, g, b))")),
+                    Some(v) => {
+                        let [r, g, b, _] = v.as_rgba(&ctx)?;
+                        Some([r, g, b].map(|c| c.clamp(0.0, 1.0)))
+                    }
+                };
+                let lines = kw.get("lines").map(|v| v.as_bool(&ctx)).transpose()?;
+                self.scene.set_look(sculta_core::render::Look { soft, bloom: bloom as f32, background, lines });
                 return Ok(Val::Bool(true));
             }
             "units" | "unit" => {
