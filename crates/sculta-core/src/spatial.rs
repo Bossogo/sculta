@@ -251,7 +251,7 @@ pub(crate) fn closest_barycentric_on_tri(p: Vec3, t: &[Vec3; 3]) -> Option<(f64,
 pub(crate) type CornerColors = [[f32; 4]; 3];
 
 /// The color at barycentric weights `w` of a triangle with corner colors `c`.
-fn mix_corner_colors(w: [f64; 3], c: &CornerColors) -> [f32; 4] {
+pub(crate) fn mix_corner_colors(w: [f64; 3], c: &CornerColors) -> [f32; 4] {
     let mix = |k: usize| (w[0] * c[0][k] as f64 + w[1] * c[1][k] as f64 + w[2] * c[2][k] as f64) as f32;
     [mix(0), mix(1), mix(2), mix(3)]
 }

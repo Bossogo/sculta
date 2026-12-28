@@ -5,13 +5,18 @@
 //! exact triangle distances, C¹ polynomial smooth-min/max blending (`k = radius`),
 //! `Q_3` manifold topology guarantee (`WT=ok NM=0 B=0`), and Newton-Raphson zero-level
 //! surface projection for smooth organic/cast fillets without external dependencies.
+//!
+//! The re-meshed surface takes its look from the inputs: each vertex mixes the nearest vertex
+//! colors of `a` and `b` across the blend band, and each face takes the material and tags of the
+//! nearest input face (see [`transfer_look`]).
 
 use crate::bvh4::Bvh4;
 use crate::invariants::MeshInvariants;
 use crate::math::{Aabb, Vec3};
-use crate::mesh::PolyMesh;
-use crate::spatial::closest_pt_on_tri;
-use smallvec::smallvec;
+use crate::fasthash::FastMap;
+use crate::mesh::{edge_key, Face, Material, PolyMesh};
+use crate::spatial::{closest_barycentric_on_tri, closest_pt_on_tri, mix_corner_colors};
+use smallvec::{smallvec, SmallVec};
 
 /// Smooth SDF boolean operation kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +41,8 @@ fn aabb_contains(bb: &Aabb, p: Vec3) -> bool {
 
 struct SdfMesh {
     tris: Vec<[Vec3; 3]>,
+    /// Source face of each triangle, and the triangle's corners in that face.
+    src: Vec<(u32, [u32; 3])>,
     tri_aabbs: Vec<Aabb>,
     bvh: Bvh4,
     bounds: Aabb,
@@ -44,13 +51,13 @@ struct SdfMesh {
 impl SdfMesh {
     fn build(mesh: &PolyMesh) -> Result<Self, String> {
         let mut tris = Vec::with_capacity(mesh.faces.len() * 2);
+        let mut src = Vec::with_capacity(mesh.faces.len() * 2);
         let mut tri_aabbs = Vec::with_capacity(mesh.faces.len() * 2);
         let mut bounds = Aabb::empty();
         for fi in 0..mesh.faces.len() {
-            for [ia, ib, ic] in mesh.triangulate_face(fi) {
-                let a = mesh.verts[ia];
-                let b = mesh.verts[ib];
-                let c = mesh.verts[ic];
+            let ring = &mesh.faces[fi].verts;
+            for corners in mesh.triangulate_face_corners(fi) {
+                let [a, b, c] = corners.map(|ci| mesh.verts[ring[ci]]);
                 let ab = Aabb {
                     min: a.min(b).min(c),
                     max: a.max(b).max(c),
@@ -58,6 +65,7 @@ impl SdfMesh {
                 bounds.min = bounds.min.min(ab.min);
                 bounds.max = bounds.max.max(ab.max);
                 tris.push([a, b, c]);
+                src.push((fi as u32, corners.map(|ci| ci as u32)));
                 tri_aabbs.push(ab);
             }
         }
@@ -67,6 +75,7 @@ impl SdfMesh {
         let bvh = Bvh4::build(tri_aabbs.len(), |i| tri_aabbs[i], |i| tri_aabbs[i].center());
         Ok(Self {
             tris,
+            src,
             tri_aabbs,
             bvh,
             bounds,
@@ -78,12 +87,19 @@ impl SdfMesh {
         self.unsigned_dist_within(p, f64::INFINITY)
     }
 
-    /// [`Self::unsigned_dist`] given an upper bound on the answer, which prunes the search. A
-    /// bound that turns out too small falls back to the unbounded search.
+    #[inline]
     fn unsigned_dist_within(&self, p: Vec3, bound: f64) -> f64 {
+        self.nearest_within(p, bound).0
+    }
+
+    /// Distance from `p` to the surface and the triangle it is measured to, given an upper bound
+    /// on the distance, which prunes the search. A bound that turns out too small falls back to
+    /// the unbounded search.
+    fn nearest_within(&self, p: Vec3, bound: f64) -> (f64, u32) {
         let pbb = Aabb { min: p, max: p };
         let start_d2 = bound * bound;
         let mut best_d2 = start_d2;
+        let mut best_ti = 0u32;
         self.bvh
             .traverse_closest(&pbb, &mut best_d2, false, |leaf, cur| {
                 for &ti in leaf {
@@ -99,14 +115,15 @@ impl SdfMesh {
                     let d2 = (q - p).len_sq();
                     if d2 < *cur {
                         *cur = d2;
+                        best_ti = ti;
                     }
                 }
                 false
             });
         if best_d2 >= start_d2 && start_d2 < f64::INFINITY {
-            return self.unsigned_dist_within(p, f64::INFINITY);
+            return self.nearest_within(p, f64::INFINITY);
         }
-        best_d2.sqrt()
+        (best_d2.sqrt(), best_ti)
     }
 
     /// Exact point-in-solid parity using +X raycast against BVH (jittered to avoid vertex/edge grazes).
@@ -308,6 +325,162 @@ const MANIFOLD_MASK: [bool; 256] = {
     }
     tbl
 };
+
+/// Merges the material lists of `a` and `b` the way an ordinary boolean does, and returns the
+/// merged list with the new slot of each material of `a` and of `b`. A body without materials
+/// joined to one that has them gets the default material; an operand `b` without materials takes
+/// the look of `a`, and has no slots of its own.
+fn merge_materials(a: &PolyMesh, b: &PolyMesh) -> (Vec<Material>, [Vec<u16>; 2]) {
+    let mut merged = a.materials.clone();
+    if merged.is_empty() && !b.materials.is_empty() {
+        merged.push(Material::default());
+    }
+    let slots_a = (0..merged.len() as u16).collect();
+    let slots_b = b
+        .materials
+        .iter()
+        .map(|m| match merged.iter().position(|x| x == m) {
+            Some(i) => i as u16,
+            None => {
+                merged.push(m.clone());
+                (merged.len() - 1) as u16
+            }
+        })
+        .collect();
+    (merged, [slots_a, slots_b])
+}
+
+/// Gives every face of a blended surface the look of the inputs it was blended from.
+///
+/// - **Vertex colors** mix from `a` to `b` across the blend band `|da - db| < k`, with exactly
+///   the input color outside it. Unpainted faces count as white, as in an ordinary boolean and in
+///   glTF, except that an unpainted tool of a cut or intersection leaves the color of `a` alone.
+///   When neither input is painted, neither is the result.
+/// - **Materials** are one per face, so they cannot mix. Faces are split along the middle of the
+///   blend, where `da == db`, so the border between two materials is a clean curve.
+/// - **Tags** come from the nearest input face, next to the `smooth` tag every blended face has.
+///
+/// UVs and analytic surfaces are not carried over: neither describes the blended surface.
+fn transfer_look(out: &mut PolyMesh, inputs: [(&PolyMesh, &SdfMesh); 2], op: SmoothBoolOp, k: f64) {
+    let is_painted = |m: &PolyMesh| m.faces.iter().any(|f| !f.colors.is_empty() && f.colors.len() == f.verts.len());
+    let painted = inputs.map(|(m, _)| is_painted(m));
+    let paint = painted[0] || painted[1];
+    let b_is_plain_tool = op != SmoothBoolOp::Union && !painted[1];
+    let (materials, slots) = merge_materials(inputs[0].0, inputs[1].0);
+
+    let nearest = |p: Vec3| inputs.map(|(_, sdf)| sdf.nearest_within(p, f64::INFINITY));
+    // Signed position across the blend: negative on the side of `a`, positive on that of `b`.
+    let mut side: Vec<f64> = Vec::with_capacity(out.verts.len());
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    for &p in &out.verts {
+        let [(da, ta), (db, tb)] = nearest(p);
+        let s = da - db;
+        side.push(s);
+        if paint {
+            let color_a = color_on(inputs[0], ta, p);
+            let color_b = if b_is_plain_tool { color_a } else { color_on(inputs[1], tb, p) };
+            let t = if k > 1e-12 { (0.5 + 0.5 * s / k).clamp(0.0, 1.0) } else { f64::from(u8::from(s > 0.0)) };
+            let w = (t * t * (3.0 - 2.0 * t)) as f32;
+            colors.push(std::array::from_fn(|c| color_a[c] + (color_b[c] - color_a[c]) * w));
+        }
+    }
+
+    if materials.len() > 1 {
+        split_faces_at_zero(out, &mut side, paint.then_some(&mut colors));
+    }
+    out.materials = materials;
+
+    let PolyMesh { verts, faces, .. } = out;
+    for f in faces {
+        let inv_n = 1.0 / f.verts.len() as f64;
+        let mid = f.verts.iter().fold(Vec3::ZERO, |c, &vi| c + verts[vi]) * inv_n;
+        let from_b = f.verts.iter().map(|&vi| side[vi]).sum::<f64>() > 0.0;
+        let look = |i: usize| {
+            let (mesh, sdf) = inputs[i];
+            &mesh.faces[sdf.src[sdf.nearest_within(mid, f64::INFINITY).1 as usize].0 as usize]
+        };
+        let src = look(usize::from(from_b));
+        for tag in &src.tags {
+            f.add_tag(tag);
+        }
+        f.mat_id = if from_b && slots[1].is_empty() {
+            // An operand without materials takes the look of the body it is blended into.
+            if slots[0].is_empty() { 0 } else { look(0).mat_id }
+        } else {
+            slots[usize::from(from_b)].get(src.mat_id as usize).copied().unwrap_or(0)
+        };
+        if paint {
+            f.colors = f.verts.iter().map(|&vi| colors[vi]).collect();
+        }
+    }
+}
+
+/// The vertex color of a mesh at `p`, read on its triangle `ti`; white where it is not painted.
+fn color_on((mesh, sdf): (&PolyMesh, &SdfMesh), ti: u32, p: Vec3) -> [f32; 4] {
+    let (fi, corners) = sdf.src[ti as usize];
+    let f = &mesh.faces[fi as usize];
+    if f.colors.is_empty() || f.colors.len() != f.verts.len() {
+        return [1.0; 4];
+    }
+    let c = corners.map(|ci| f.colors[ci as usize]);
+    match closest_barycentric_on_tri(p, &sdf.tris[ti as usize]) {
+        Some((_, w)) => mix_corner_colors(w, &c),
+        None => c[0],
+    }
+}
+
+/// Splits every face that crosses the zero line of a per-vertex value, so that no face has
+/// corners on both sides. The new vertices lie on the old edges, so the shape does not change.
+fn split_faces_at_zero(out: &mut PolyMesh, value: &mut Vec<f64>, mut colors: Option<&mut Vec<[f32; 4]>>) {
+    let old = std::mem::take(&mut out.faces);
+    let mut cuts: FastMap<(usize, usize), usize> = FastMap::default();
+    for f in old {
+        let n = f.verts.len();
+        let above = |value: &[f64], i: usize| value[f.verts[i % n]] > 0.0;
+        let crossings = (0..n).filter(|&i| above(value, i) != above(value, i + 1)).count();
+        if crossings == 0 {
+            out.faces.push(f);
+            continue;
+        }
+        // Two crossings cut a face in two. A saddle has four, and is cut as two triangles.
+        let rings: SmallVec<[SmallVec<[usize; 4]>; 2]> = if crossings == 2 {
+            smallvec![f.verts.clone()]
+        } else {
+            (1..n - 1).map(|i| smallvec![f.verts[0], f.verts[i], f.verts[i + 1]]).collect()
+        };
+        for ring in rings {
+            let mut parts: [SmallVec<[usize; 4]>; 2] = [SmallVec::new(), SmallVec::new()];
+            for (i, &u) in ring.iter().enumerate() {
+                let v = ring[(i + 1) % ring.len()];
+                let (su, sv) = (value[u], value[v]);
+                parts[usize::from(su > 0.0)].push(u);
+                if (su > 0.0) != (sv > 0.0) {
+                    let cut = *cuts.entry(edge_key(u, v)).or_insert_with(|| {
+                        let (lo, hi) = edge_key(u, v);
+                        // Kept off the ends, so that no edge has zero length.
+                        let t = (value[lo] / (value[lo] - value[hi])).clamp(0.02, 0.98);
+                        let p = out.verts[lo].lerp(out.verts[hi], t);
+                        out.verts.push(p);
+                        value.push(0.0);
+                        if let Some(colors) = colors.as_deref_mut() {
+                            let (c0, c1) = (colors[lo], colors[hi]);
+                            colors.push(std::array::from_fn(|c| c0[c] + (c1[c] - c0[c]) * t as f32));
+                        }
+                        out.verts.len() - 1
+                    });
+                    parts[0].push(cut);
+                    parts[1].push(cut);
+                }
+            }
+            for verts in parts {
+                if verts.len() >= 3 {
+                    let lineage = out.alloc_lineage();
+                    out.faces.push(Face { verts, lineage, ..f.clone() });
+                }
+            }
+        }
+    }
+}
 
 /// Execute a smooth SDF boolean (`Union`, `Difference`, or `Intersection`) between `a` and `b`
 /// with smooth fillet radius `radius`.
@@ -609,9 +782,6 @@ pub fn smooth_boolean(
     };
 
     let mut out = PolyMesh::new();
-    out.materials = a.materials.clone();
-    let b_mat_offset = out.materials.len() as u16;
-    out.materials.extend(b.materials.iter().cloned());
     out.smooth_angle_deg = a.smooth_angle_deg;
     out.weighted_normals = a.weighted_normals;
 
@@ -729,21 +899,6 @@ pub fn smooth_boolean(
     }
 
     // 5. Emit Surface Nets dual quads across every interior sign-change grid edge.
-    let has_mats = !out.materials.is_empty();
-    let pick_mat = |verts: &[Vec3], quad: [usize; 4]| -> u16 {
-        if !has_mats {
-            return 0;
-        }
-        let c = (verts[quad[0]] + verts[quad[1]] + verts[quad[2]] + verts[quad[3]]) * 0.25;
-        let da = sdf_a.unsigned_dist(c);
-        let db = sdf_b.unsigned_dist(c);
-        if db < da && !b.materials.is_empty() {
-            b_mat_offset
-        } else {
-            0
-        }
-    };
-
     let mut emit_quad = |q: [u32; 4], flip: bool| {
         if q.contains(&u32::MAX) {
             return;
@@ -753,13 +908,11 @@ pub fn smooth_boolean(
         } else {
             [q[0] as usize, q[1] as usize, q[2] as usize, q[3] as usize]
         };
-        let mid = pick_mat(&out.verts, ring);
-        let fi = out.add_face(
+        out.add_face(
             smallvec![ring[0], ring[1], ring[2], ring[3]],
             op_id,
             Some("smooth"),
         );
-        out.faces[fi].mat_id = mid;
     };
 
     for z in 1..(nz - 1) {
@@ -812,6 +965,7 @@ pub fn smooth_boolean(
     if out.faces.is_empty() {
         return Err("smooth boolean produced an empty mesh".into());
     }
+    transfer_look(&mut out, [(a, &sdf_a), (b, &sdf_b)], op, k);
     let inv = MeshInvariants::compute(&out);
     if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
         out.flip_winding();

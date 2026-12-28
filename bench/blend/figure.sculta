@@ -1,0 +1,37 @@
+# Benchmark figure for smooth blends: 16 smooth_add and 3 smooth_cut calls over swept limbs
+# 5-15 units thick on a figure about 300 units across. Z up, front faces -Y.
+# Run: python3 bench/blend/bench_blend.py
+def ellipsoid2(a, b, c, p) = sphere(1, segs=28) | scale(a, b, c) | move(p[0], p[1], p[2])
+def limb(path, r0, r1) = sweep(circle2d(1, segs=20), bezier(path, segs=22), scales=[r0, (r0 + r1) * 0.54, r1], cap="round")
+
+# --- Left arm: shoulder, upper arm, forearm, palm, thumb, two finger groups (6 adds, 1 cut)
+arm_l = limb([(26, 0, 232), (48, 3, 228), (66, 4, 208), (82, 2, 190)], 10.5, 7.2)
+arm_l = arm_l | smooth_add(sphere(12.5, segs=28, at=(27, 0, 230)), 4, voxel_size=0.6)
+arm_l = arm_l | smooth_add(limb([(82, 2, 190), (98, -6, 178), (116, -22, 172), (132, -34, 170)], 7.4, 5.2), 3, voxel_size=0.6)
+arm_l = arm_l | smooth_add(ellipsoid2(9, 6.5, 5, (139, -39, 170)), 2.5, voxel_size=0.45)
+arm_l = arm_l | smooth_add(limb([(136, -40, 173), (139, -47, 178), (143, -52, 181), (147, -55, 182)], 2.9, 2.3), 1.2, voxel_size=0.28)
+arm_l = arm_l | smooth_add(limb([(144, -42, 171), (152, -47, 171), (158, -51, 167), (159, -52, 161)], 2.8, 2.2), 1.0, voxel_size=0.28)
+arm_l = arm_l | smooth_add(limb([(143, -37, 169), (152, -42, 168), (158, -45, 164), (159, -46, 158)], 2.8, 2.2), 1.0, voxel_size=0.28)
+arm_l = arm_l | smooth_cut(torus(8.2, 1.1, segs=32, at=(98, -6.5, 179), rot=(0, 58, -22)), 0.8, voxel_size=0.4)
+
+# --- Right arm, bent up (4 adds, 1 cut)
+arm_r = limb([(-26, 0, 232), (-46, 4, 226), (-60, 8, 206), (-68, 6, 184)], 10.5, 7.2)
+arm_r = arm_r | smooth_add(sphere(12.5, segs=28, at=(-27, 0, 230)), 4, voxel_size=0.6)
+arm_r = arm_r | smooth_add(limb([(-68, 6, 184), (-80, -10, 188), (-92, -26, 204), (-98, -34, 222)], 7.4, 5.2), 3, voxel_size=0.6)
+arm_r = arm_r | smooth_add(ellipsoid2(6.5, 6, 9, (-99, -36, 231)), 2.5, voxel_size=0.45)
+arm_r = arm_r | smooth_add(limb([(-95, -38, 230), (-91, -43, 235), (-89, -46, 240), (-88, -47, 245)], 2.9, 2.3), 1.2, voxel_size=0.28)
+arm_r = arm_r | smooth_cut(torus(8.0, 1.0, segs=32, at=(-80, -10.5, 189), rot=(28, -42, 0)), 0.8, voxel_size=0.4)
+
+# --- Legs: thigh, knee, calf, foot (3 adds each)
+leg_l = limb([(16, 0, 140), (22, -3, 112), (25, -6, 92), (26, -5, 74)], 14.5, 9.6)
+leg_l = leg_l | smooth_add(sphere(10.2, segs=28, at=(26, -6.5, 75)), 3.5, voxel_size=0.72)
+leg_l = leg_l | smooth_add(limb([(26, -5, 74), (28, 3, 54), (29, 3, 32), (30, 0, 12)], 9.4, 6.0), 4, voxel_size=0.72)
+leg_l = leg_l | smooth_add(limb([(30, 3, 7), (31, -6, 7), (32, -15, 6), (33, -24, 5)], 7.0, 5.0), 3, voxel_size=0.6)
+leg_r = limb([(-16, 0, 140), (-24, 2, 112), (-30, 4, 92), (-34, 8, 74)], 14.5, 9.6)
+leg_r = leg_r | smooth_add(sphere(10.2, segs=28, at=(-34, 6.5, 75)), 3.5, voxel_size=0.72)
+leg_r = leg_r | smooth_add(limb([(-34, 8, 74), (-38, 18, 54), (-41, 24, 32), (-44, 26, 12)], 9.4, 6.0), 4, voxel_size=0.72)
+leg_r = leg_r | smooth_add(limb([(-44, 28, 7), (-46, 20, 7), (-48, 11, 6), (-50, 2, 5)], 7.0, 5.0), 3, voxel_size=0.6)
+
+# --- Neck socket carved out of a swept torso (1 cut)
+torso = sweep(ellipse2d(1, 1.5, segs=32), bezier([(0, 2, 136), (0, -2, 164), (0, 0, 196), (0, 2, 236)], segs=26), scales=[15, 12, 17, 13], cap="round")
+torso = torso | smooth_cut(cyl(8, 26, segs=28, at=(0, 1, 250)), 3, voxel_size=0.72)

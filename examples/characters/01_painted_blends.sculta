@@ -1,0 +1,15 @@
+# Smooth blends keep paint, materials and tags.
+# sculta eval --scene --view iso --size 1200 --aa --render out.png examples/characters/01_painted_blends.sculta
+units("mm")
+smooth(75)
+
+# 1. Vertex colours from both parts survive and mix across the blend radius.
+_body = sphere(20, segs=48) | scale(1, 0.85, 1.1) | vcolor(low=(0.95, 0.45, 0.25), high=(1.0, 0.80, 0.35), axis=z)
+_arm = sweep(circle2d(1, segs=24), bezier([(10, 0, 4), (24, -4, 8), (32, -8, 20), (34, -10, 32)], segs=24), scales=[8.5, 7, 5.5], cap="round") | vcolor((0.20, 0.55, 0.75))
+blob = _body | smooth_add(_arm, 5) | smooth_cut(sphere(6, at=(-4, -20, 6)) | vcolor((0.35, 0.10, 0.25)), 2)
+
+# 2. Materials are one per face, so they meet in a clean line along the middle of the blend.
+_skin = sweep(circle2d(1, segs=28), [(0, 0, -22), (0, 0, 0), (0, 0, 24)], scales=[5.5, 7, 6.5], cap="round") | mat("skin", color=(0.91, 0.66, 0.52), roughness=0.6)
+_sleeve = cone(11, 8.5, 20, segs=40, z0=8) | mat("sleeve", color=(0.16, 0.24, 0.42), roughness=0.85)
+_glove = sphere(8.5, segs=36, at=(0, 0, -24)) | mat("glove", color=(0.75, 0.16, 0.14), roughness=0.4)
+forearm = _skin | smooth_add(_sleeve, 2.5) | smooth_add(_glove, 3) | move(66, 0, 0)
