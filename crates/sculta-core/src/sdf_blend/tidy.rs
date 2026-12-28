@@ -7,6 +7,7 @@
 
 use crate::fasthash::FastSet;
 use crate::math::Vec3;
+use crate::sorting::SharedSort as _;
 use smallvec::SmallVec;
 
 /// Edges below this many cells are collapsed.
@@ -79,7 +80,7 @@ impl Seam {
         for _ in 0..3 {
             let collapsed = t.collapse_short();
             let flipped = t.flip_thin();
-            if collapsed + flipped == 0 {
+            if collapsed + flipped + t.unfold() == 0 {
                 break;
             }
         }
@@ -149,7 +150,8 @@ impl Tidy<'_> {
                 }
             }
         }
-        if on_edge != 2 || faces.len() < 3 {
+        // Two faces can only lie around `u` alone when one of them stays behind.
+        if on_edge != 2 || (faces.len() < 3 && faces.iter().all(|&f| ring_of(f).len() == 3)) {
             return false;
         }
         let bad_link = |w: u32| w != v && !apexes.contains(&w) && self.connected(v, w);
@@ -172,6 +174,11 @@ impl Tidy<'_> {
             }
             if new.len() < 3 {
                 continue;
+            }
+            // Two faces on the same corners would enclose nothing.
+            let has = |g: u32, w: u32| ring_of(g).contains(&w) || (w == v && ring_of(g).contains(&u));
+            if self.star[v as usize].iter().chain(&faces).any(|&g| g != f && new.iter().all(|&w| has(g, w))) {
+                return false;
             }
             let (n0, n1) = (normal(verts, old), normal(verts, &new));
             let (h0, h1) = (height(verts, old, n0), height(verts, &new, n1));
@@ -199,6 +206,51 @@ impl Tidy<'_> {
         true
     }
 
+    /// Moves points of the blend that lie beyond their neighbors back between them. Around such a
+    /// point some faces are upside down.
+    fn unfold(&mut self) -> usize {
+        let mut done = 0;
+        for u in 0..self.star.len() {
+            if self.star[u].is_empty() || self.seam.rank[u] != Rank::Blend {
+                continue;
+            }
+            let ring_of = |f: u32| &self.seam.facets[f as usize].ring;
+            // Whichever way the faces turn, their sum depends only on the outline around them.
+            let around = self.star[u].iter().fold(Vec3::ZERO, |s, &f| s + normal(&self.seam.verts, ring_of(f))).normalized();
+            let flattest = |t: &Self, verts: &[Vec3]| {
+                let turn = |&f: &u32| normal(verts, &t.seam.facets[f as usize].ring).normalized().dot(around);
+                t.star[u].iter().map(turn).fold(1.0, f64::min)
+            };
+            if flattest(self, &self.seam.verts) > 0.2 {
+                continue;
+            }
+            // Where neighbors almost coincide, the right place is between those.
+            let was = self.seam.verts[u];
+            let mean = |power: i32| {
+                let near = self.star[u].iter().map(|&f| self.seam.verts[self.next_to(f, u as u32)[1] as usize]);
+                let (sum, all) = near.fold((Vec3::ZERO, 0.0), |(s, all), p| {
+                    let w = (p - was).len().max(1e-6 * self.seam.h).powi(-power);
+                    (s + p * w, all + w)
+                });
+                sum * (1.0 / all)
+            };
+            let places = [mean(0), mean(3)];
+            let mut verts = std::mem::take(&mut self.seam.verts);
+            let mut best = (0.7, was);
+            for p in places {
+                verts[u] = p;
+                let flat = flattest(self, &verts);
+                if flat > best.0 && (p - was).len() < self.seam.h {
+                    best = (flat, p);
+                }
+            }
+            done += usize::from(best.1 != was);
+            verts[u] = best.1;
+            self.seam.verts = verts;
+        }
+        done
+    }
+
     fn flip_thin(&mut self) -> usize {
         (0..self.seam.facets.len()).filter(|&fi| self.flip(fi as u32) || self.drop_thin(fi as u32)).count()
     }
@@ -212,52 +264,59 @@ impl Tidy<'_> {
         }
         let len = |a: u32, b: u32| (verts[a as usize] - verts[b as usize]).len_sq();
         let mut edges = [(x, y), (y, z), (z, x)];
-        edges.sort_by(|p, q| len(p.0, p.1).total_cmp(&len(q.0, q.1)));
+        edges.sort_shared_by(|p, q| len(p.0, p.1).total_cmp(&len(q.0, q.1)));
         let limit = self.seam.h * self.seam.h;
         edges.into_iter().filter(|&(a, b)| len(a, b) < limit).collect::<SmallVec<[_; 3]>>().into_iter().any(|(a, b)| self.collapse(a, b) || self.collapse(b, a))
     }
 
-    /// Joins a thin triangle to the face across its longest edge, and splits both the other way.
+    /// Joins a triangle to a neighbor, and splits both the other way: a thin one across its longest
+    /// edge, and one that is upside down where a corner of it lies inside the neighbor.
     fn flip(&mut self, f: u32) -> bool {
         let verts = &self.seam.verts;
         let [x, y, z] = self.seam.facets[f as usize].ring[..] else { return false };
-        let h0 = height(verts, &[x, y, z], normal(verts, &[x, y, z]));
-        if h0 > THIN * self.seam.h {
-            return false;
-        }
+        let n0 = normal(verts, &[x, y, z]);
+        let h0 = height(verts, &[x, y, z], n0);
+        let thin = h0 <= THIN * self.seam.h;
         let len = |a: u32, b: u32| (verts[a as usize] - verts[b as usize]).len_sq();
         let mut sides = [(x, y, z), (y, z, x), (z, x, y)];
-        sides.sort_by(|p, q| len(q.0, q.1).total_cmp(&len(p.0, p.1)));
-        let (a, b, c) = sides[0];
-        let Some(&g) = self.star[a as usize].iter().find(|&&g| g != f && self.next_to(g, b)[1] == a && self.seam.facets[g as usize].ring.contains(&b)) else {
-            return false;
-        };
-        let across = &self.seam.facets[g as usize].ring;
-        let from = self.seam.facets[g as usize].from;
-        let n_g = normal(verts, across).normalized();
-        let start = across.iter().position(|&w| w == a).unwrap_or(0);
-        // The outline of both faces: c, a, the others of g, b.
-        let outline: SmallVec<[u32; 5]> = std::iter::once(c).chain((0..across.len()).map(|i| across[(start + i) % across.len()])).collect();
-        let mut best: Option<(f64, [SmallVec<[u32; 4]>; 2])> = None;
-        for d in 2..outline.len() - 1 {
-            if self.connected(c, outline[d]) {
+        sides.sort_shared_by(|p, q| len(q.0, q.1).total_cmp(&len(p.0, p.1)));
+        for (i, (a, b, c)) in sides.into_iter().enumerate() {
+            let Some(&g) = self.star[a as usize].iter().find(|&&g| g != f && self.next_to(g, b)[1] == a && self.seam.facets[g as usize].ring.contains(&b)) else {
+                continue;
+            };
+            let across = &self.seam.facets[g as usize].ring;
+            let from = self.seam.facets[g as usize].from;
+            let n_g = normal(verts, across).normalized();
+            let folded = n0.dot(n_g) < -0.5 * n0.len();
+            if !folded && !(thin && i == 0) {
                 continue;
             }
-            let parts: [SmallVec<[u32; 4]>; 2] = [outline[..=d].into(), outline[d..].iter().copied().chain([c]).collect()];
-            let worst = parts
-                .iter()
-                .map(|p| {
-                    let n = normal(verts, p);
-                    if n.dot(n_g) < TURN * n.len() { 0.0 } else { height(verts, p, n) }
-                })
-                .fold(f64::INFINITY, f64::min);
-            if worst > 1.5 * h0 && best.as_ref().is_none_or(|(w, _)| worst > *w) {
-                best = Some((worst, parts));
+            let start = across.iter().position(|&w| w == a).unwrap_or(0);
+            // The outline of both faces: c, a, the others of g, b.
+            let outline: SmallVec<[u32; 5]> = std::iter::once(c).chain((0..across.len()).map(|i| across[(start + i) % across.len()])).collect();
+            let mut best: Option<(f64, [SmallVec<[u32; 4]>; 2])> = None;
+            for d in 2..outline.len() - 1 {
+                if self.connected(c, outline[d]) {
+                    continue;
+                }
+                let parts: [SmallVec<[u32; 4]>; 2] = [outline[..=d].into(), outline[d..].iter().copied().chain([c]).collect()];
+                let worst = parts
+                    .iter()
+                    .map(|p| {
+                        let n = normal(verts, p);
+                        if n.dot(n_g) < TURN * n.len() { 0.0 } else { height(verts, p, n) }
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if worst > if folded { 0.0 } else { 1.5 * h0 } && best.as_ref().is_none_or(|(w, _)| worst > *w) {
+                    best = Some((worst, parts));
+                }
+            }
+            if let Some((_, parts)) = best {
+                self.replace([f, g], parts, from);
+                return true;
             }
         }
-        let Some((_, parts)) = best else { return false };
-        self.replace([f, g], parts, from);
-        true
+        false
     }
 
     /// Puts two faces with the same outline in the place of two others.
@@ -396,6 +455,38 @@ mod tests {
         assert_eq!(s.facets.len(), 2);
         assert!(s.facets.iter().all(|f| f.ring.contains(&2) && f.ring.contains(&3) && f.from == Some((1, 7))));
         assert!(s.facets.iter().all(|f| normal(&s.verts, &f.ring).z > 0.9));
+    }
+
+    #[test]
+    fn a_point_beyond_its_neighbors_moves_back_between_them() {
+        let flat = |s: &Seam| s.facets.iter().map(|f| normal(&s.verts, &f.ring).normalized().z).fold(1.0, f64::min);
+        for rank in [Rank::Blend, Rank::Input] {
+            // The middle of a hexagon sits outside of it.
+            let ring: Vec<Vec3> = (0..6).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_3).map(|t| Vec3::new(t.cos(), t.sin(), 0.0)).collect();
+            let mut verts = vec![Vec3::new(1.4, 0.7, 0.01)];
+            verts.extend(ring);
+            let facets = (0..6).map(|i| Facet { ring: smallvec![0, i + 1, (i + 1) % 6 + 1], from: None }).collect();
+            let mut s = Seam { verts, rank: vec![Rank::Input; 7], facets, outside: FastSet::default(), h: 2.0 };
+            s.rank[0] = rank;
+            assert!(flat(&s) < 0.0);
+            s.tidy();
+            assert_eq!(flat(&s) > 0.99, rank == Rank::Blend, "an input stays as it is");
+        }
+    }
+
+    #[test]
+    fn a_point_with_two_faces_leaves_one_of_them() {
+        // Vertex 0 lies on a quad and an upside-down triangle, close to vertex 1.
+        let verts = vec![Vec3::new(0.05, -0.05, 0.0), Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)];
+        let facets = vec![
+            Facet { ring: smallvec![0, 2, 3, 4], from: None },
+            Facet { ring: smallvec![0, 4, 1], from: None },
+            Facet { ring: smallvec![0, 1, 2], from: None },
+        ];
+        let mut s = Seam { verts, rank: vec![Rank::Blend, Rank::Cut, Rank::Input, Rank::Input, Rank::Input], facets, outside: FastSet::default(), h: 1.0 };
+        s.tidy();
+        assert_eq!(s.facets.len(), 1);
+        assert!(!s.facets[0].ring.contains(&0) && s.facets[0].ring.contains(&1));
     }
 
     #[test]
